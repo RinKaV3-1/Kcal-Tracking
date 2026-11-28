@@ -3104,6 +3104,25 @@ const INGREDIENT_FIELDS_RULE = "FIELDS: 'seen' = what you see for this ingredien
 //     description amount is never overridden);
 //   * a scale reading is a number, any prose it wrote goes in a separate note;
 //   * meal totals from per-100g x grams.
+// Typical dietary fibre per 100 g (as eaten) for common foods, used ONLY when the model returned no
+// fibre figure at all for an ingredient (a missing field, not an explicit 0). Rough on purpose.
+const TYPICAL_FIBER = [
+  [/\b(beans?|lentils?|chickpeas?|peas|pupel|lęš|lesi|avinž|žirn)/, 6.5],
+  [/\b(oat|oats|oatmeal|porridge|bran|muesli|granola|rye|avižų|avizu)/, 8],
+  [/\b(chia|flax|linseed)/, 30],
+  [/\b(almonds?|nuts?|peanuts?|walnuts?|hazelnuts?|seeds?)\b/, 8],
+  [/\b(whole ?(wheat|grain|meal)|wholemeal|brown rice|buckwheat|quinoa|bulgur|grikiai|pilno)/, 2.8],
+  [/\b(bread|toast|bun|bagel|wrap|tortilla|duona)/, 3],
+  [/\b(pasta|spaghetti|noodles?|macaroni|penne|rice|ryžiai|makaron)/, 1.2],
+  [/\b(potato|bulv)/, 1.8],
+  [/\b(fries|chips)\b/, 3],
+  [/\b(broccoli|cauliflower|cabbage|carrot|spinach|salad|lettuce|cucumber|tomato|pepper|onion|vegetable|veg|zucchini|courgette|mushroom|brokol|kopūst|morka|salot|agurk|pomidor)/, 2.3],
+  [/\b(apple|pear|banana|orange|mandarin|berry|berries|kiwi|fruit|avocado|obuol|bananas)/, 2.2],
+];
+const typicalFiberPer100 = name => { const n = String(name || "").toLowerCase(); const hit = TYPICAL_FIBER.find(([re]) => re.test(n)); return hit ? hit[1] : 0; };
+// Fibre per 100 g for a saved label: its own figure, or - for labels saved before fibre was tracked -
+// a typical value for that kind of food. Re-save the label with its real fibre row to replace it.
+const labelFiber = p => (p && p.fib != null && p.fib !== "") ? (parseFloat(p.fib) || 0) : typicalFiberPer100(p && p.name);
 const foodNum = (v, lo, hi, d = 0) => { const n = typeof v === "number" ? v : parseFloat(String(v == null ? "" : v).replace(",", ".")); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
 function parseScaleDigits(v) {
   if (v == null || v === "") return null;
@@ -3132,7 +3151,7 @@ function normalizeFoodIngredient(raw, ps) {
   // 1. Which saved label is this? The model says; we verify.
   const claimed = raw.matchedProduct == null ? "" : String(raw.matchedProduct).trim();
   let prod = claimed && !/^(null|none|n\/a|-)$/i.test(claimed) ? (findProductByName(ps, claimed) || matchProduct(claimed, ps)) : null;
-  const aiK = foodNum(raw.kcal, 0, 100000), aiP = foodNum(raw.protein, 0, 100), aiC = foodNum(raw.carbs, 0, 100), aiF = foodNum(raw.fat, 0, 100), aiFb = foodNum(raw.fiber != null ? raw.fiber : raw.fib, 0, 100);
+  const aiK = foodNum(raw.kcal, 0, 100000), aiP = foodNum(raw.protein, 0, 100), aiC = foodNum(raw.carbs, 0, 100), aiF = foodNum(raw.fat, 0, 100), aiFbGiven = raw.fiber != null || raw.fib != null, aiFb = aiFbGiven ? foodNum(raw.fiber != null ? raw.fiber : raw.fib, 0, 100) : -1;
   let doubt = null;
   // If the model ALSO read numbers off the package and they are nowhere near the saved label's,
   // it is more likely a different product than a mislabelled saved one - don't link, flag it.
@@ -3140,8 +3159,11 @@ function normalizeFoodIngredient(raw, ps) {
     const ratio = aiK / prod.kcal;
     if ((ratio > 1.7 || ratio < 0.55) && Math.abs(aiK - prod.kcal) > 30) { doubt = prod; prod = null; }
   }
-  const per = prod ? { kcal: prod.kcal, protein: prod.p, carbs: prod.c, fat: prod.f, fiber: prod.fib != null ? prod.fib : aiFb }
-    : { kcal: aiK > 950 ? 0 : aiK, protein: aiP, carbs: aiC, fat: aiF, fiber: aiFb };
+  // A saved label without a fibre figure (made before fibre was tracked) falls back to the model's
+  // number, then to a typical value for that kind of food; an explicit 0 from the model stays 0.
+  const fbFallback = aiFb >= 0 ? aiFb : typicalFiberPer100(prod ? prod.name : readName);
+  const per = prod ? { kcal: prod.kcal, protein: prod.p, carbs: prod.c, fat: prod.f, fiber: prod.fib != null ? prod.fib : fbFallback }
+    : { kcal: aiK > 950 ? 0 : aiK, protein: aiP, carbs: aiC, fat: aiF, fiber: fbFallback };
   // 2. Amount.
   let digits = parseScaleDigits(raw.scaleDigits != null ? raw.scaleDigits : raw._scaleRead);
   // Several weighings of the same food (two avocado halves): every reading counts.
@@ -3243,11 +3265,12 @@ async function aFood(imgs, ps, mt, desc, apiKey) {
       + "   • Korean carrot salad / cabbage salad with light dressing: 60–110 kcal\n"
       + "   • Mayo-based salads: 120–180 kcal\n"
       + "   • Cream/butter sauce: 150–250 kcal · tomato sauce: 60–100 kcal\n"
+      + "   FIBRE per 100 g (cooked, as served): white rice/pasta 0.5–1.5 g · buckwheat 2.5–3 g · potatoes 1.5–2 g · fried/breaded meat 0.5–1 g · plain meat/fish 0 g · salad and cooked vegetables 1.5–3 g · bread/bun 2.5–4 g · fries 3 g · beans/lentils 6–8 g · fruit 1.5–2.5 g · sauces 0–1 g.\n"
       + "3. DO NOT add 'cooking oil' as a separate ingredient unless the dish is clearly deep-fried with visible oil pooling. Frying oil for breaded items is already counted in their per-100g value.\n"
       + "4. Estimate weights honestly from the photo. A standard canteen plate of rice is ~150–200g, a meat portion ~120–160g, a side salad ~50–80g.\n"
-      + "5. Per-ingredient kcal/protein/carbs/fat MUST be PER-100g standard values for that food. Top-level total kcal/protein/carbs/fat = sum of (per-100g × weight / 100) — i.e. actual meal totals.\n\n"
+      + "5. Per-ingredient kcal/protein/carbs/fat/fiber MUST be PER-100g standard values for that food (fiber = dietary fibre in g; read the 'Fibre / Skaidulinės medžiagos / Ballaststoffe' row off a published table when there is one). Top-level total kcal/protein/carbs/fat = sum of (per-100g × weight / 100) — i.e. actual meal totals.\n\n"
       + "Reply ONLY with JSON, nothing else:\n"
-      + '{"type":"meal","name":"","kcal":0,"protein":0,"carbs":0,"fat":0,"totalGrams":0,"eatingOut":true,"notes":"eating-out estimate — say here if the numbers came from a published nutrition table in a photo","newProduct":null,"ingredients":[{"name":"menu item or generic component","weightG":0,"kcal":0,"protein":0,"carbs":0,"fat":0,"canteen":true}]}';
+      + '{"type":"meal","name":"","kcal":0,"protein":0,"carbs":0,"fat":0,"totalGrams":0,"eatingOut":true,"notes":"eating-out estimate — say here if the numbers came from a published nutrition table in a photo","newProduct":null,"ingredients":[{"name":"menu item or generic component","weightG":0,"kcal":0,"protein":0,"carbs":0,"fat":0,"fiber":0,"canteen":true}]}';
   } else if (compressed.length === 0) {
     // Description-only home meal — no photos, so none of the scale-reading instructions below
     // apply (they were previously sent even with zero photos, which risked the model fixating
@@ -3589,7 +3612,7 @@ async function lookupBarcode(code) {
     p: Math.round((n.proteins_100g||0)*10)/10,
     c: Math.round((n.carbohydrates_100g||0)*10)/10,
     f: Math.round((n.fat_100g||0)*10)/10,
-    fib: Math.round((n.fiber_100g||0)*10)/10,
+    fib: n.fiber_100g != null ? Math.round(n.fiber_100g*10)/10 : null,
     packSizeG, servingG,
   };
 }
@@ -4740,7 +4763,7 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
     const prod = (ing._canteen || ing._pinned) ? null : ((ing._matchedName && findProductByName(products, ing._matchedName)) || bestMatch(ing.name));
     let kcal100, p100, c100, f100, fb100, matched, source;
     if (prod) {
-      kcal100 = prod.kcal; p100 = prod.p; c100 = prod.c; f100 = prod.f; fb100 = prod.fib || 0;
+      kcal100 = prod.kcal; p100 = prod.p; c100 = prod.c; f100 = prod.f; fb100 = labelFiber(prod);
       matched = prod.name; source = "label";
     } else if (ing._pinned) {
       kcal100 = ing._kcal100 ?? 0; p100 = ing._p100 ?? 0; c100 = ing._c100 ?? 0; f100 = ing._f100 ?? 0; fb100 = ing._fib100 ?? ing.fiber ?? 0;
@@ -5710,7 +5733,7 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
         <div style={{marginBottom:8}}><CookedSwitch prod={lblPicked} value={lblCooked} onChange={setLblCooked} grams={lblG}/></div>
         <div style={{display:"flex",gap:7}}>
           <button onClick={()=>{setLblPicked(null);setLblG("");setLblCooked(null);}} style={{flex:1,padding:"8px 0",borderRadius:8,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:12}}>← Back</button>
-          <button onClick={()=>{const weighed=parseFloat(lblG)||0;if(!weighed)return;const g=dryEquivalentG(weighed,lblCooked);const s=g/100;setLblItems(p=>[...p,{id:Date.now(),name:lblPicked.name,weightG:g,cookedG:lblCooked?weighed:undefined,cookedHow:lblCooked?lblCooked.label:undefined,kcal:lblPicked.kcal*s,protein:lblPicked.p*s,carbs:lblPicked.c*s,fat:lblPicked.f*s,fiber:(lblPicked.fib||0)*s}]);setLblPicked(null);setLblG("");setLblSearch("");setLblCooked(null);}} disabled={!parseFloat(lblG)} style={{flex:2,padding:"8px 0",borderRadius:8,background:parseFloat(lblG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(lblG)?"pointer":"default",fontSize:T.body}}>+ Add</button>
+          <button onClick={()=>{const weighed=parseFloat(lblG)||0;if(!weighed)return;const g=dryEquivalentG(weighed,lblCooked);const s=g/100;setLblItems(p=>[...p,{id:Date.now(),name:lblPicked.name,weightG:g,cookedG:lblCooked?weighed:undefined,cookedHow:lblCooked?lblCooked.label:undefined,kcal:lblPicked.kcal*s,protein:lblPicked.p*s,carbs:lblPicked.c*s,fat:lblPicked.f*s,fiber:labelFiber(lblPicked)*s}]);setLblPicked(null);setLblG("");setLblSearch("");setLblCooked(null);}} disabled={!parseFloat(lblG)} style={{flex:2,padding:"8px 0",borderRadius:8,background:parseFloat(lblG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(lblG)?"pointer":"default",fontSize:T.body}}>+ Add</button>
         </div>
       </div>)}
       {lblItems.length>0&&!lblPicked&&(()=>{const tot=lblItems.reduce((a,b)=>({kcal:a.kcal+b.kcal,protein:a.protein+b.protein,carbs:a.carbs+b.carbs,fat:a.fat+b.fat,fiber:a.fiber+(b.fiber||0)}),{kcal:0,protein:0,carbs:0,fat:0,fiber:0});return(<div style={{marginTop:10}}>
@@ -5800,7 +5823,7 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
             <button onClick={()=>{setMPickedProd(null);setMCooked(null);}} style={{flex:1,padding:"7px 0",borderRadius:6,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>← Back</button>
             <button onClick={()=>{
               const weighed=parseFloat(mPickedG)||0;if(weighed<=0)return;const g=dryEquivalentG(weighed,mCooked);const s=g/100;
-              const newLab={id:Date.now()+Math.random(),name:mPickedProd.name,weightG:g,kcal:mPickedProd.kcal*s,protein:mPickedProd.p*s,carbs:mPickedProd.c*s,fat:mPickedProd.f*s,fiber:(mPickedProd.fib||0)*s};
+              const newLab={id:Date.now()+Math.random(),name:mPickedProd.name,weightG:g,kcal:mPickedProd.kcal*s,protein:mPickedProd.p*s,carbs:mPickedProd.c*s,fat:mPickedProd.f*s,fiber:labelFiber(mPickedProd)*s};
               const newList=[...manualLabels,newLab];
               setManualLabels(newList);
               const tot=newList.reduce((a,l)=>({k:a.k+l.kcal,p:a.p+l.protein,c:a.c+l.carbs,f:a.f+l.fat,fb:a.fb+(l.fiber||0)}),{k:0,p:0,c:0,f:0,fb:0});
@@ -5987,7 +6010,7 @@ function BarcodeScanSheet({onAdd,onAddKeepOpen,onClose,onFinish,onPickLabels,api
 
   const macrosFor = g => {
     const s = dryEquivalentG(parseFloat(g)||0, bcCooked)/100;
-    return {kcal:Math.round(found.kcal*s), protein:Math.round(found.p*s*10)/10, carbs:Math.round(found.c*s*10)/10, fat:Math.round(found.f*s*10)/10, fiber:Math.round((found.fib||0)*s*10)/10};
+    return {kcal:Math.round(found.kcal*s), protein:Math.round(found.p*s*10)/10, carbs:Math.round(found.c*s*10)/10, fat:Math.round(found.f*s*10)/10, fiber:Math.round(labelFiber(found)*s*10)/10};
   };
 
   const logIt = () => {
@@ -5996,7 +6019,7 @@ function BarcodeScanSheet({onAdd,onAddKeepOpen,onClose,onFinish,onPickLabels,api
     (onAddKeepOpen||onAdd)({
       id:Date.now(), mealType, name:found.name, kcal:m.kcal, protein:m.protein, carbs:m.carbs, fat:m.fat, fiber:m.fiber,
       notes:`${Math.round(g)}g${bcCooked?` ${bcCooked.label.toLowerCase()} (≈${Math.round(dryEquivalentG(g,bcCooked))}g ${bcCooked.factor>=1?"dry":"raw"})`:""} · scanned barcode`, time:new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"}),
-      newProduct:{name:found.name, kcal:found.kcal, p:found.p, c:found.c, f:found.f, fib:found.fib||0, packSizeG:found.packSizeG, servingG:found.servingG, barcode:found.barcode, categories:[], addedAt:Date.now()},
+      newProduct:{name:found.name, kcal:found.kcal, p:found.p, c:found.c, f:found.f, fib:found.fib, packSizeG:found.packSizeG, servingG:found.servingG, barcode:found.barcode, categories:[], addedAt:Date.now()},
     });
     setBcCooked(null);
     setAddedCount(c=>c+1);
@@ -6208,18 +6231,19 @@ function CreatePrepSheet({products,onSave,onClose,apiKey,setProducts}){
         </div>
         <div style={{display:"flex",gap:6,marginTop:8}}>
           <button onClick={()=>setPickedProd(null)} style={{flex:1,padding:"7px 0",borderRadius:6,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>← Back</button>
-          <button onClick={()=>{const g=parseFloat(pickedG)||0;if(g<=0)return;setLabelIngs(p=>[...p,{id:Date.now()+Math.random(),name:pickedProd.name,weightG:g,kcal100:pickedProd.kcal,p100:pickedProd.p,c100:pickedProd.c,f100:pickedProd.f}]);setPickedProd(null);setPickedG("");setPickSearch("");}} disabled={!parseFloat(pickedG)} style={{flex:2,padding:"7px 0",borderRadius:6,background:parseFloat(pickedG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(pickedG)?"pointer":"default",fontSize:12}}>+ Add</button>
+          <button onClick={()=>{const g=parseFloat(pickedG)||0;if(g<=0)return;setLabelIngs(p=>[...p,{id:Date.now()+Math.random(),name:pickedProd.name,weightG:g,kcal100:pickedProd.kcal,p100:pickedProd.p,c100:pickedProd.c,f100:pickedProd.f,fib100:labelFiber(pickedProd)}]);setPickedProd(null);setPickedG("");setPickSearch("");}} disabled={!parseFloat(pickedG)} style={{flex:2,padding:"7px 0",borderRadius:6,background:parseFloat(pickedG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(pickedG)?"pointer":"default",fontSize:12}}>+ Add</button>
         </div>
       </div>)}
       {labelIngs.length>0&&!pickedProd&&<button onClick={()=>{
-        const ings=labelIngs.map(ing=>({name:ing.name,weightG:String(ing.weightG),kcal:ing.kcal100,protein:ing.p100,carbs:ing.c100,fat:ing.f100}));
+        const ings=labelIngs.map(ing=>({name:ing.name,weightG:String(ing.weightG),kcal:ing.kcal100,protein:ing.p100,carbs:ing.c100,fat:ing.f100,fiber:ing.fib100||0}));
         const totalK=labelIngs.reduce((s,i)=>s+i.kcal100*i.weightG/100,0);
         const totalP=labelIngs.reduce((s,i)=>s+i.p100*i.weightG/100,0);
         const totalC=labelIngs.reduce((s,i)=>s+i.c100*i.weightG/100,0);
         const totalF=labelIngs.reduce((s,i)=>s+i.f100*i.weightG/100,0);
+        const totalFb=labelIngs.reduce((s,i)=>s+(i.fib100||0)*i.weightG/100,0);
         const totalG=labelIngs.reduce((s,i)=>s+i.weightG,0);
         setResult({ingredients:ings,totalKcal:totalK,totalProtein:totalP,totalCarbs:totalC,totalFat:totalF,estimatedWeightG:totalG,notes:""});
-        setForm({kcal:String(Math.round(totalK)),protein:String(Math.round(totalP)),carbs:String(Math.round(totalC)),fat:String(Math.round(totalF))});
+        setForm({kcal:String(Math.round(totalK)),protein:String(Math.round(totalP)),carbs:String(Math.round(totalC)),fat:String(Math.round(totalF)),fiber:String(Math.round(totalFb*10)/10)});
         if(!wt){const est=estimateCookedWeightG(labelIngs);setWt(String(Math.round(est>0?est:totalG)));}
         setPrepIngredients(ings);
         setBuildMode(null);
@@ -6736,7 +6760,7 @@ function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProduct
                     {isCanteen&&<span style={{fontSize:9,color:C.yellow,background:C.yellow+"15",padding:"1px 6px",borderRadius:6,flexShrink:0,fontWeight:600}}>🍴 canteen</span>}
                     <span style={{fontSize:T.sm,color:C.muted,fontFamily:"monospace",flexShrink:0,marginLeft:"auto"}}>{m.time}</span>
                   </div>
-                  <div style={{display:"flex",gap:10}}><Chip val={m.kcal} label="kcal" color={C.lime}/><Chip val={m.protein} label="P" color={C.blue}/><Chip val={m.carbs} label="C" color={C.orange}/><Chip val={m.fat} label="F" color={C.purple}/></div>
+                  <div style={{display:"flex",gap:10,flexWrap:"wrap"}}><Chip val={m.kcal} label="kcal" color={C.lime}/><Chip val={m.protein} label="P" color={C.blue}/><Chip val={m.carbs} label="C" color={C.orange}/><Chip val={m.fat} label="F" color={C.purple}/>{(m.fiber||0)>0&&<span style={{fontFamily:"monospace",fontSize:11}}><span style={{color:C.teal}}>{Math.round(m.fiber*10)/10}</span><span style={{color:C.muted}}>fib</span></span>}</div>
                 </div>
                 <span style={{color:C.muted,fontSize:11,alignSelf:"center"}}>{isExp?"▲":"▼"}</span>
               </button>
@@ -7895,7 +7919,12 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
               // Pre-filled from last time (same set number), so a set done as planned is one tap.
               // − / + nudge the weight (2.5 kg, 1 kg under 20 kg) and the reps.
               const setNo=(ex.sets||[]).length;
-              const lastReps=last?.sets?.[setNo]?.reps ?? last?.sets?.[last.sets.length-1]?.reps ?? (ex.sets||[])[setNo-1]?.reps;
+              // Pre-fill: from the set you just did THIS session when there is one (round 2 starts where
+              // round 1 ended - 7 x 8 again, not last month's numbers), otherwise from the same set number
+              // last time. Weight already carries over because the box keeps what was typed.
+              const prevThisSession=(ex.sets||[])[setNo-1]?.reps;
+              const lastTimeReps=last?.sets?.[setNo]?.reps ?? last?.sets?.[last.sets.length-1]?.reps;
+              const lastReps=prevThisSession ?? lastTimeReps;
               const w=parseFloat(ex.weight)||0;
               const wStep=w>=20?2.5:1;
               const setW=v=>update(s=>{const cc={...s.combos[ci]};cc.exercises=cc.exercises.map(x=>x.id===ex.id?{...x,weight:v}:x);const combos=[...s.combos];combos[ci]=cc;return{...s,combos};});
@@ -7915,7 +7944,7 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
                     </div>
                   </div>
                   <div>
-                    <div style={{fontSize:10,color:C.muted,marginBottom:3}}>Reps{lastReps?<span> · last {lastReps}</span>:null}</div>
+                    <div style={{fontSize:10,color:C.muted,marginBottom:3}}>Reps{prevThisSession!=null?<span> · same as set {setNo}</span>:lastTimeReps?<span> · last {lastTimeReps}</span>:null}</div>
                     <div style={{display:"flex",gap:4,alignItems:"center"}}>
                       <button type="button" onClick={()=>bumpReps(-1)} aria-label={`Fewer reps for ${ex.name}`} style={stepBtn}>−</button>
                       <input key={`${ex.id}:${setNo}`} id={`reps-${ex.id}`} type="text" inputMode="numeric" aria-label={`Reps for ${ex.name}`} placeholder="reps" defaultValue={lastReps!=null?String(lastReps):""}
@@ -10341,7 +10370,7 @@ function HistoryTab({weights,setWeights,weightPhases,setWeightPhases,products,se
         const log=logs[date];if(!log)return null;
         const dt=DAY_TYPES[log.dayType]||DAY_TYPES.rest;const actKcal=(log.activities||[]).reduce((s,a)=>s+a.kcal,0)+(log.burnedExtra||0);
         // Include all four macros in totals so carbs+fat appear in the collapsed row
-        const totals=log.meals?.reduce((a,m)=>({kcal:a.kcal+m.kcal,protein:a.protein+(m.protein||0),carbs:a.carbs+(m.carbs||0),fat:a.fat+(m.fat||0)}),{kcal:0,protein:0,carbs:0,fat:0})||{kcal:0,protein:0,carbs:0,fat:0};
+        const totals=log.meals?.reduce((a,m)=>({kcal:a.kcal+m.kcal,protein:a.protein+(m.protein||0),carbs:a.carbs+(m.carbs||0),fat:a.fat+(m.fat||0),fiber:a.fiber+(m.fiber||0)}),{kcal:0,protein:0,carbs:0,fat:0,fiber:0})||{kcal:0,protein:0,carbs:0,fat:0,fiber:0};
         const tagEmojis=(log.tags||[]).map(tid=>DAY_TAGS.find(t=>t.id===tid)?.emoji).filter(Boolean);
         const dayWeight=weightByDate[date];const isExp=expanded===date;
         // Use the weight closest to this date (or latest weight ever logged, or target weight,
@@ -10418,6 +10447,7 @@ function HistoryTab({weights,setWeights,weightPhases,setWeightPhases,products,se
                 <span style={{color:C.blue}}>{Math.round(totals.protein)}P</span>
                 <span style={{color:C.orange}}>{Math.round(totals.carbs)}C</span>
                 <span style={{color:C.purple}}>{Math.round(totals.fat)}F</span>
+                {totals.fiber>0&&<span style={{color:C.teal}}>{Math.round(totals.fiber)}fib</span>}
                 {dayWeight&&<span style={{color:C.lime}}>{dayWeight.toFixed(1)}kg</span>}
                 {actKcal>0&&(()=>{
                   // Group burned kcal by activity type for the collapsed row summary
@@ -10452,7 +10482,7 @@ function HistoryTab({weights,setWeights,weightPhases,setWeightPhases,products,se
             <div style={{marginBottom:10}}><div style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:6}}>Tags</div><div style={{display:"flex",flexWrap:"wrap",gap:5}}>{DAY_TAGS.map(tag=>{const active=(log.tags||[]).includes(tag.id);return(<button key={tag.id} onClick={()=>toggleTag(date,tag.id)} style={{padding:"5px 10px",borderRadius:20,border:`1px solid ${active?C.lime:C.border}`,background:active?`${C.lime}18`:C.bg,color:active?C.lime:C.muted,cursor:"pointer",fontSize:11}}>{tag.emoji} {tag.label}</button>);})}</div></div>
             <div style={{marginBottom:10}}><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:7}}><span style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase",letterSpacing:"0.08em"}}>Meals ({log.meals?.length||0})</span><button onClick={()=>setAddMealDate(addMealDate===date?null:date)} style={{fontSize:11,color:C.lime,background:"none",border:`1px solid ${C.lime}`,borderRadius:6,padding:"3px 10px",cursor:"pointer",fontWeight:600}}>+ Add</button></div>{addMealDate===date&&<AddMealSheet products={products} mealPreps={mealPreps||[]} setMealPreps={setMealPreps||(()=>{})} onAdd={entry=>{addEntryToDay(date,entry);setAddMealDate(null);}} onAddKeepOpen={entry=>addEntryToDay(date,entry)} onClose={()=>setAddMealDate(null)} apiKey={profile?.apiKey} aiPrefs={profile?.aiPrefs} initialMode="photos" mealFavorites={mealFavorites} setMealFavorites={setMealFavorites} dateLabel={new Date(date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"})}/>}<div style={{display:"flex",flexDirection:"column",gap:6}}>{log.meals?.map(m=>{
               const mtEmoji=["🌅","☀️","🌙","🍎","🥤"][["breakfast","lunch","dinner","snack","drink"].indexOf(m.mealType)]||"";
-              return(<div key={m.id}>{editMeal?.date===date&&editMeal?.id===m.id?<EditMealInline meal={m} onSave={meal=>updateMeal(date,meal)} onCancel={()=>setEditMeal(null)} products={products} apiKey={profile?.apiKey}/>:<div style={{background:C.bg,borderRadius:10,padding:"9px 12px"}}><div style={{display:"flex",alignItems:"center",gap:8}}><div style={{flex:1,minWidth:0}}><div style={{display:"flex",alignItems:"baseline",gap:6,marginBottom:3,flexWrap:"wrap"}}><span style={{fontSize:T.body,fontWeight:600,color:C.text,wordBreak:"break-word"}}>{mtEmoji} {m.name}</span><span style={{fontSize:10,color:C.muted,fontFamily:"monospace",flexShrink:0}}>{m.time}</span></div><div style={{display:"flex",gap:8}}><Chip val={m.kcal} label="k" color={C.lime}/><Chip val={m.protein} label="P" color={C.blue}/><Chip val={m.carbs} label="C" color={C.orange}/><Chip val={m.fat} label="F" color={C.purple}/></div></div><button onClick={()=>setEditMeal({date,id:m.id})} style={{background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:12,cursor:"pointer",padding:"4px 7px",borderRadius:6,lineHeight:1}}>✎</button><button onClick={()=>deleteMeal(date,m.id)} style={{background:"none",border:"none",color:C.faint,fontSize:16,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button></div>{m.notes&&<div style={{fontSize:10,color:C.muted,marginTop:5,lineHeight:1.4,wordBreak:"break-word"}}>📋 {m.notes}</div>}</div>}</div>);
+              return(<div key={m.id}>{editMeal?.date===date&&editMeal?.id===m.id?<EditMealInline meal={m} onSave={meal=>updateMeal(date,meal)} onCancel={()=>setEditMeal(null)} products={products} apiKey={profile?.apiKey}/>:<div style={{background:C.bg,borderRadius:10,padding:"9px 12px"}}><div style={{display:"flex",alignItems:"center",gap:8}}><div style={{flex:1,minWidth:0}}><div style={{display:"flex",alignItems:"baseline",gap:6,marginBottom:3,flexWrap:"wrap"}}><span style={{fontSize:T.body,fontWeight:600,color:C.text,wordBreak:"break-word"}}>{mtEmoji} {m.name}</span><span style={{fontSize:10,color:C.muted,fontFamily:"monospace",flexShrink:0}}>{m.time}</span></div><div style={{display:"flex",gap:8}}><Chip val={m.kcal} label="k" color={C.lime}/><Chip val={m.protein} label="P" color={C.blue}/><Chip val={m.carbs} label="C" color={C.orange}/><Chip val={m.fat} label="F" color={C.purple}/>{(m.fiber||0)>0&&<span style={{fontFamily:"monospace",fontSize:11}}><span style={{color:C.teal}}>{Math.round(m.fiber*10)/10}</span><span style={{color:C.muted}}>fib</span></span>}</div></div><button onClick={()=>setEditMeal({date,id:m.id})} style={{background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:12,cursor:"pointer",padding:"4px 7px",borderRadius:6,lineHeight:1}}>✎</button><button onClick={()=>deleteMeal(date,m.id)} style={{background:"none",border:"none",color:C.faint,fontSize:16,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button></div>{m.notes&&<div style={{fontSize:10,color:C.muted,marginTop:5,lineHeight:1.4,wordBreak:"break-word"}}>📋 {m.notes}</div>}</div>}</div>);
             })}{!log.meals?.length&&<div style={{fontSize:12,color:C.muted,padding:"4px 0"}}>No meals.</div>}</div></div>
             <div><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:7}}><span style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase",letterSpacing:"0.08em"}}>Activities{actKcal>0&&<span style={{color:C.orange,marginLeft:6}}>+{Math.round(actKcal)}kcal</span>}</span><button onClick={()=>setAddActDate(addActDate===date?null:date)} style={{fontSize:11,color:C.orange,background:"none",border:`1px solid ${C.orange}`,borderRadius:6,padding:"3px 10px",cursor:"pointer",fontWeight:600}}>+ Add</button></div>{addActDate===date&&<div style={{marginBottom:8}}><AddActManual onAdd={act=>addAct(date,act)} onCancel={()=>setAddActDate(null)}/></div>}<div style={{display:"flex",flexDirection:"column",gap:6}}>{(log.activities||[]).map(a=><div key={a.id}>{editAct?.date===date&&editAct?.id===a.id?<EditActInline act={a} onSave={act=>updateAct(date,act)} onCancel={()=>setEditAct(null)}/>:<div style={{background:C.bg,borderRadius:10,padding:"9px 12px",display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:18}}>{a.type==="gym"?"🏋️":a.type==="run"?"🏃":"🚶"}</span><div style={{flex:1}}><span style={{fontSize:T.body,color:C.text}}>{a.label}</span><div style={{display:"flex",gap:8,marginTop:2}}><span style={{fontFamily:"monospace",fontSize:11,color:C.orange}}>{Math.round(a.kcal)}kcal</span>{a.distanceKm&&<span style={{fontFamily:"monospace",fontSize:T.sm,color:C.muted}}>{a.distanceKm}km</span>}{a.durationMin&&<span style={{fontFamily:"monospace",fontSize:T.sm,color:C.muted}}>{a.durationMin}min</span>}</div></div><button onClick={()=>setEditAct({date,id:a.id})} style={{background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:12,cursor:"pointer",padding:"4px 7px",borderRadius:6,lineHeight:1}}>✎</button><button onClick={()=>deleteAct(date,a.id)} style={{background:"none",border:"none",color:C.faint,fontSize:16,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button></div>}</div>)}{!(log.activities||[]).length&&<div style={{fontSize:12,color:C.muted,padding:"4px 0"}}>No activities.</div>}</div></div>
             {/* Medications for this date — shown alongside meals/activities for the same day

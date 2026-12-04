@@ -6768,7 +6768,7 @@ function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProduct
         subtitle={todayW
           ? `${todayW.weight.toFixed(2)} kg today${wDelta!==null?`  ·  ${wDelta<0?"↓":"↑"}${Math.abs(wDelta).toFixed(2)} vs previous`:""}`
           : prevW
-            ? `Not logged today  ·  last ${prevW.weight.toFixed(2)} kg (${new Date(prevW.date+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"})})`
+            ? `Not logged today  ·  last ${prevW.weight.toFixed(2)} kg (${new Date(prevW.date+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"})})`
             : "Not logged today"}>
         <div style={{display:"flex",gap:SP.sm}}>
           <input type="text" inputMode="decimal" pattern="[0-9]*[.]?[0-9]*" step="0.05" aria-label="Weight in kilograms" placeholder={todayW?"Update weight…":"e.g. 75.00"} value={wInput} onChange={e=>{setWInput(e.target.value.replace(",","."));if(wErr)setWErr("");}} onKeyDown={e=>e.key==="Enter"&&logWeight()} style={{flex:1,background:C.bg,border:`1px solid ${wErr?C.red:C.border}`,borderRadius:R.sm,padding:`${SP.sm}px ${SP.md}px`,color:C.text,fontFamily:"monospace",outline:"none",minHeight:44}}/>
@@ -6780,7 +6780,7 @@ function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProduct
         {/* "Earlier entries" = everything that isn't today's. This used to be weights.slice(1,4),
             which assumes today's weight sits at index 0 — when today wasn't logged yet, that
             skipped the most recent entry entirely, so the list disagreed with the Progress tab. */}
-        {weights.filter(w=>w.date!==TODAY()).slice(0,3).map(e=>(<div key={e.date} style={{display:"flex",justifyContent:"space-between",marginTop:SP.sm}}><span style={{fontSize:T.sm,color:C.muted}}>{new Date(e.date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"})}</span><span style={{fontFamily:"monospace",fontSize:T.sm,color:C.muted}}>{e.weight.toFixed(2)} kg</span></div>))}
+        {weights.filter(w=>w.date!==TODAY()).slice(0,3).map(e=>(<div key={e.date} style={{display:"flex",justifyContent:"space-between",marginTop:SP.sm}}><span style={{fontSize:T.sm,color:C.muted}}>{new Date(e.date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric"})}</span><span style={{fontFamily:"monospace",fontSize:T.sm,color:C.muted}}>{e.weight.toFixed(2)} kg</span></div>))}
       </Collapse>
 
       {!profileOK&&<button onClick={onGoToSettings} style={{width:"100%",marginBottom:10,background:"#1a1400",border:`1px solid ${C.yellow}40`,borderRadius:10,padding:"9px 14px",display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer"}}><span style={{fontSize:12,color:C.yellow}}>Complete profile for personalized targets</span><span style={{color:C.muted,fontSize:12}}>→</span></button>}
@@ -7420,18 +7420,43 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
   // push an exercise back and want whatever moved up to become the one they do now. Tracking
   // the moved exercise instead would leave you still "on" the exercise you just postponed.
   // This is the same rule the ▲/▼ buttons follow, so both routes behave identically.
+  // After the active combo changes shape (an exercise moved out or removed), make sure the round
+  // can still go on. Moving the exercise you were on into another combo used to leave the active
+  // combo with only exercises already done this round (or none at all): nothing could be logged
+  // and the round never ended, because rest only starts when a set is logged - the session was
+  // stuck until the exercise was moved back. Now:
+  //   - everything left in the combo is done for this round -> the round ends and rest starts;
+  //   - the combo is empty -> go on to the next combo that has exercises;
+  //   - otherwise the cursor is clamped onto an exercise that exists.
+  const settleRound = s => {
+    if (s.resting) return s;
+    const exs = s.combos[s.currentComboIdx]?.exercises || [];
+    if (!exs.some(e => !e.retired)) {
+      const n = s.combos.length;
+      for (let k = 1; k < n; k++) {
+        const i = (s.currentComboIdx + k) % n;
+        if ((s.combos[i]?.exercises || []).some(e => !e.retired)) return {...s, ...commitComboTime(s), currentComboIdx: i, currentExInRound: 0};
+      }
+      return {...s, currentExInRound: 0};
+    }
+    const h = s.roundHandled || {};
+    if (!roundBlockers(s).length && exs.some(e => h[e.id])) {
+      const cleared = {...h}; exs.forEach(e => { delete cleared[e.id]; });
+      return {...s, roundHandled: cleared, currentExInRound: 0, resting: true, restStartedAt: Date.now()};
+    }
+    return {...s, currentExInRound: Math.min(s.currentExInRound, Math.max(0, exs.length - 1))};
+  };
   const moveExerciseTo = (fromCombo, fromIdx, toCombo, toIdx) => {
     updateAction(s=>{
-      if(!s.combos[fromCombo]||!s.combos[toCombo]) return s;
+      if(!s.combos[fromCombo]) return s;
       const combos = s.combos.map(c=>({...c, exercises:[...(c.exercises||[])]}));
+      // toCombo === combos.length means "a brand-new combo at the end".
+      if(toCombo===combos.length) combos.push({id:Date.now()+Math.random(), exercises:[]});
+      if(!combos[toCombo]) return s;
       const [moved] = combos[fromCombo].exercises.splice(fromIdx,1);
       if(!moved) return s;
       combos[toCombo].exercises.splice(Math.max(0,Math.min(toIdx,combos[toCombo].exercises.length)),0,moved);
-      // Dragging the last exercise out of the active combo would leave the cursor pointing past
-      // the end of it; clamp so the panel always has a valid position to render.
-      const cur = combos[s.currentComboIdx];
-      const curEx = Math.min(s.currentExInRound, Math.max(0, (cur?.exercises.length||1)-1));
-      return {...s, combos, currentExInRound:curEx};
+      return settleRound({...s, combos});
     });
   };
 
@@ -7448,11 +7473,7 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
       const combos=[...s.combos]; combos[comboIdx]=c;
       // Clamp the cursor if it pointed at or past the removed exercise, same rule
       // moveExerciseTo already applies when a combo shrinks out from under the cursor.
-      let currentExInRound = s.currentExInRound;
-      if(comboIdx===s.currentComboIdx){
-        currentExInRound = Math.min(currentExInRound, Math.max(0, c.exercises.length-1));
-      }
-      return {...s, combos, currentExInRound};
+      return comboIdx===s.currentComboIdx ? settleRound({...s, combos}) : {...s, combos};
     });
     if(swapOpenFor===exId) setSwapOpenFor(null);
     if(moveOpenFor===exId) setMoveOpenFor(null);
@@ -7922,7 +7943,7 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
                 landing row to drop on, so a combo that's been emptied out has no way to receive
                 anything back via drag. Pointer drag is also unreliable on iOS Safari. This works
                 regardless of target combo state. */}
-            {session.combos.length>1&&<button onClick={()=>setMoveOpenFor(moveOpenFor===ex.id?null:ex.id)} style={{fontSize:11,color:C.orange,background:"none",border:"none",textDecoration:"underline"}}>⇥ move to combo</button>}
+            {<button onClick={()=>setMoveOpenFor(moveOpenFor===ex.id?null:ex.id)} style={{fontSize:11,color:C.orange,background:"none",border:"none",textDecoration:"underline"}}>⇥ move to combo</button>}
             {/* Kick an exercise out of the combo entirely — previously missing, so the only fix
                 for an accidentally-added or unwanted exercise was cancelling the whole session.
                 Confirmed only when it actually has logged sets to lose; an untouched row removes
@@ -7944,7 +7965,12 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
                 style={{padding:"5px 10px",borderRadius:10,background:C.bg,border:`1px solid ${C.border}`,color:C.text,fontSize:11}}>
                 Combo {tci+1}{tc.exercises.length===0?" (empty)":""}
               </button>
-            ))}</div>
+            ))}
+              <button onClick={()=>{moveExerciseTo(ci,ei,session.combos.length,0);setMoveOpenFor(null);}} aria-label={`Move ${ex.name} to a new combo`}
+                style={{padding:"5px 10px",borderRadius:10,background:`${C.orange}15`,border:`1px dashed ${C.orange}`,color:C.orange,fontSize:11,fontWeight:600}}>
+                + New combo {session.combos.length+1}
+              </button>
+            </div>
           </div>)}
           {swapOpenFor===ex.id&&(()=>{
             // Free-text search across the WHOLE library once typed — the same-muscle-group list
@@ -8730,7 +8756,7 @@ function WeightProgressCard({profile,weights,setWeights,weightPhases,setWeightPh
   const rangeLatestW=wRangedWeights[0]||null;
   const rangeDelta=rangeFirstW&&rangeLatestW?rangeLatestW.weight-rangeFirstW.weight:null;
   const rangeLabel = wEffectiveMode==="phase" ? "this phase"
-    : (wEffectiveMode==="custom"&&wRangeStart) ? "since "+new Date(wRangeStart+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"})
+    : (wEffectiveMode==="custom"&&wRangeStart) ? "since "+new Date(wRangeStart+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"})
     : "since start";
   const wSpark=[...wRangedWeights].reverse();
   const wVals=wSpark.map(w=>w.weight);
@@ -8841,11 +8867,11 @@ function WeightProgressCard({profile,weights,setWeights,weightPhases,setWeightPh
         <input type="date" value={wDate} max={TODAY()} onChange={e=>setWDate(e.target.value)} style={{flex:"1 1 130px",background:C.bg,border:`1px solid ${wDate===TODAY()?C.border:C.lime}`,borderRadius:8,padding:"7px 10px",color:wDate===TODAY()?C.muted:C.lime,fontSize:T.body,fontFamily:"monospace",outline:"none"}}/>
         <button onClick={logWeight} style={{padding:"7px 14px",borderRadius:8,background:C.lime,border:"none",color:"#000",fontWeight:700,cursor:"pointer",fontSize:12}}>Log</button>
       </div>
-      {wDate!==TODAY()&&<div style={{fontSize:10,color:C.lime,marginBottom:6,fontFamily:"monospace"}}>↳ logging for {new Date(wDate+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"})}{weights.find(w=>w.date===wDate)?" (will overwrite existing)":""}</div>}
+      {wDate!==TODAY()&&<div style={{fontSize:10,color:C.lime,marginBottom:6,fontFamily:"monospace"}}>↳ logging for {new Date(wDate+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric"})}{weights.find(w=>w.date===wDate)?" (will overwrite existing)":""}</div>}
       <div style={{display:"flex",flexDirection:"column",gap:4,maxHeight:showAllW?420:200,overflowY:"auto"}}>
         {weights.slice(0,showAllW?weights.length:14).map((e,i)=>(<div key={e.date}>{editWIdx===i
-          ?<div style={{display:"flex",gap:6,alignItems:"center"}}><span style={{fontSize:11,color:C.muted,flexShrink:0,minWidth:70}}>{new Date(e.date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"})}</span><input type="text" inputMode="decimal" pattern="[0-9]*[.]?[0-9]*" step="0.05" value={editWVal} onChange={ev=>setEditWVal(ev.target.value.replace(",","."))} autoFocus style={{flex:1,background:C.bg,border:`1px solid ${C.lime}`,borderRadius:6,padding:"4px 7px",color:C.text,fontSize:T.body,fontFamily:"monospace",outline:"none"}}/><button onClick={()=>saveEditW(i)} style={{padding:"4px 9px",borderRadius:5,background:C.lime,border:"none",color:"#000",fontWeight:700,cursor:"pointer",fontSize:11}}>✓</button><button onClick={()=>setEditWIdx(null)} style={{padding:"4px 7px",borderRadius:5,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>✕</button></div>
-          :<div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><span style={{fontSize:11,color:C.muted}}>{new Date(e.date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"})}</span><div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:i===0?C.lime:C.text}}>{e.weight.toFixed(2)} kg</span><button onClick={()=>{setEditWIdx(i);setEditWVal(String(e.weight));}} style={{background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:10,cursor:"pointer",padding:"2px 5px",borderRadius:4}}>✎</button><button onClick={()=>deleteWeight(i)} style={{background:"none",border:"none",color:C.faint,fontSize:T.body,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button></div></div>
+          ?<div style={{display:"flex",gap:6,alignItems:"center"}}><span style={{fontSize:11,color:C.muted,flexShrink:0,minWidth:70}}>{new Date(e.date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric"})}</span><input type="text" inputMode="decimal" pattern="[0-9]*[.]?[0-9]*" step="0.05" value={editWVal} onChange={ev=>setEditWVal(ev.target.value.replace(",","."))} autoFocus style={{flex:1,background:C.bg,border:`1px solid ${C.lime}`,borderRadius:6,padding:"4px 7px",color:C.text,fontSize:T.body,fontFamily:"monospace",outline:"none"}}/><button onClick={()=>saveEditW(i)} style={{padding:"4px 9px",borderRadius:5,background:C.lime,border:"none",color:"#000",fontWeight:700,cursor:"pointer",fontSize:11}}>✓</button><button onClick={()=>setEditWIdx(null)} style={{padding:"4px 7px",borderRadius:5,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>✕</button></div>
+          :<div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><span style={{fontSize:11,color:C.muted}}>{new Date(e.date+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric"})}</span><div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:i===0?C.lime:C.text}}>{e.weight.toFixed(2)} kg</span><button onClick={()=>{setEditWIdx(i);setEditWVal(String(e.weight));}} style={{background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:10,cursor:"pointer",padding:"2px 5px",borderRadius:4}}>✎</button><button onClick={()=>deleteWeight(i)} style={{background:"none",border:"none",color:C.faint,fontSize:T.body,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button></div></div>
         }</div>))}
       </div>
       {weights.length>14&&<button onClick={()=>setShowAllW(p=>!p)} style={{width:"100%",marginTop:6,padding:"6px 0",borderRadius:6,background:"none",border:`1px dashed ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>{showAllW?"▴ Show recent only":`▾ Show all ${weights.length} entries`}</button>}

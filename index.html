@@ -1974,13 +1974,16 @@ function getExerciseRecords(exerciseName, gymSessions) {
   let heaviest = null, e1rm = null, mostReps = null, volume = null, sessions = 0;
   for (const sess of (gymSessions||[])) {
     let vol = 0, seen = false;
+    // every set of this exercise in this session, in order - the record line shows the whole day
+    // it was set (a top single after 8 and 6 reps reads "60kg × 8/6/1", not just "× 1")
+    const daySets = [];
     for (const combo of (sess.combos||[])) for (const ex of (combo.exercises||[])) {
       if (normExName(ex.name) !== nl) continue;
       for (const s of (ex.sets||[])) {
         const w = parseFloat(setWeightOf(s, ex)) || 0, r = Number(s.reps) || 0;
         if (r <= 0) continue;
-        seen = true; vol += w * r;
-        if (w > 0 && (!heaviest || w > heaviest.weight || (w === heaviest.weight && r > heaviest.reps))) heaviest = {weight: w, reps: r, date: sess.date};
+        seen = true; vol += w * r; daySets.push({w, r});
+        if (w > 0 && (!heaviest || w > heaviest.weight || (w === heaviest.weight && r > heaviest.reps))) heaviest = {weight: w, reps: r, date: sess.date, daySets};
         const est = epley1RM(w, r);
         if (est > 0 && (!e1rm || est > e1rm.value)) e1rm = {value: est, weight: w, reps: r, date: sess.date};
         if (!mostReps || r > mostReps.reps || (r === mostReps.reps && w > mostReps.weight)) mostReps = {reps: r, weight: w, date: sess.date};
@@ -2002,6 +2005,15 @@ function setBeatsRecords(set, ex, records) {
   return out;
 }
 const fmtKg = n => `${Math.round(n * 10) / 10}kg`;
+// The heaviest-set record with every set done that day: one weight -> "60kg × 8/6/1",
+// several -> "60kg (50kg×10 · 55kg×8 · 60kg×1)". Falls back to the single set.
+function fmtBestSet(h) {
+  if (!h) return "";
+  const ds = Array.isArray(h.daySets) && h.daySets.length ? h.daySets : [{w: h.weight, r: h.reps}];
+  if (ds.length === 1) return `${fmtKg(h.weight)} × ${h.reps}`;
+  if (ds.every(x => x.w === ds[0].w)) return `${fmtKg(h.weight)} × ${ds.map(x => x.r).join("/")}`;
+  return `${fmtKg(h.weight)} (${ds.map(x => (x.w > 0 ? fmtKg(x.w) : "bw") + "×" + x.r).join(" · ")})`;
+}
 // "last time" as one line: the weight(s) and the reps of every set, e.g.
 //   uniform  "80kg · 10/10/8"      bodyweight  "bodyweight · 30"
 //   mixed    "60kg×10 · 70kg×8 · 80kg×6"   (each set with the weight it was actually done at)
@@ -2913,6 +2925,24 @@ async function resizeImg(dataUrl, maxPx=1024) {
     img.src = dataUrl;
   });
 }
+// Cut a region (fractions of the photo's width/height: [x0,y0,x1,y1]) out of a photo and blow it
+// up to about outW px wide - the focused scale read looks at the display up close this way.
+async function cropImageBox(dataUrl, box, outW = 1000) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const x = Math.round(box[0] * img.width), y = Math.round(box[1] * img.height);
+      const w = Math.max(1, Math.round((box[2] - box[0]) * img.width)), h = Math.max(1, Math.round((box[3] - box[1]) * img.height));
+      const k = Math.min(4, outW / w);
+      const c = document.createElement("canvas"); c.width = Math.round(w * k); c.height = Math.round(h * k);
+      const ctx = c.getContext("2d"); ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, x, y, w, h, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", 0.9));
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
 async function prepImgs(imgs) {
   // Resize every photo concurrently rather than one at a time — image decode happens off the
   // main thread in every modern browser, so awaiting them sequentially in a loop was paying
@@ -3000,7 +3030,16 @@ const TEXT_MODEL   = "claude-haiku-4-5"; // text-only calls
 // Photo Extras prompt, which gives it little to deliberate over, answers the same kind of
 // photos in about five seconds. If the API ever refuses the parameter the call is repeated
 // without it (once, remembered for the session), so this can only make a call faster, never fail.
-let thinkingParamRejected = false;
+//
+// How thinking is switched off differs by model: claude-sonnet-5-5 rejects {type:"disabled"} with a
+// 400 ("send {type: between_tools} instead") and wants {type:"between_tools"}; the older models take
+// "disabled". A model that rejects whichever form it was sent is remembered (per model) and asked
+// again without the parameter. That retry used to depend on a single session-wide flag: when the
+// main photo analysis and the scale-display reads (sent at the same moment) all got the 400, the
+// first answer to arrive set the flag and every other one then skipped its own retry and failed -
+// "Meal analysis failed" on the first tap, fine on the second.
+const thinkingOffParam = m => /^claude-sonnet-5-5/.test(m) ? { type: "between_tools" } : { type: "disabled" };
+const thinkingRejectedFor = new Set();
 async function fetchClaudeOnce(content, apiKey, model, maxTokens) {
   const headers = { "Content-Type": "application/json" };
   if (apiKey && !inClaudeAI()) {
@@ -3008,7 +3047,8 @@ async function fetchClaudeOnce(content, apiKey, model, maxTokens) {
     headers["anthropic-version"] = "2023-06-01";
     headers["anthropic-dangerous-direct-browser-access"] = "true";
   }
-  const buildBody = noThinking => JSON.stringify({ model: modelFor(model||VISION_MODEL), max_tokens: maxTokens||1500, ...(noThinking ? { thinking: { type: "disabled" } } : {}), messages: [{ role: "user", content }] });
+  const buildBody = noThinking => { const m = modelFor(model||VISION_MODEL); return JSON.stringify({ model: m, max_tokens: maxTokens||1500, ...(noThinking && !thinkingRejectedFor.has(m) ? { thinking: thinkingOffParam(m) } : {}), messages: [{ role: "user", content }] }); };
+  const sentThinking = body => /"thinking":/.test(body);
   // There used to be NO timeout at all: a request that stalled (a mobile connection dropping
   // mid-response is enough) left the UI on "Analyzing… 120s" indefinitely and nothing was ever
   // logged. Every attempt is now aborted after a deadline that scales with how many photos it
@@ -3035,15 +3075,22 @@ async function fetchClaudeOnce(content, apiKey, model, maxTokens) {
     }
   };
   const t0 = Date.now();
-  let data = await post(buildBody(!thinkingParamRejected));
-  if (data && data.error && !thinkingParamRejected && /thinking/i.test(String(data.error.message || ""))) {
-    thinkingParamRejected = true;
-    data = await post(buildBody(false));
-  }
+  // Each request decides for itself whether ITS body carried the thinking parameter, so calls
+  // running side by side all recover from the same rejection.
+  const thinkingRetry = async (body, d) => {
+    if (d && d.error && sentThinking(body) && /thinking/i.test(String(d.error.message || ""))) {
+      thinkingRejectedFor.add(modelFor(model||VISION_MODEL));
+      return post(buildBody(false));
+    }
+    return d;
+  };
+  let body = buildBody(true);
+  let data = await thinkingRetry(body, await post(body));
   // The newer vision model isn't available to every key/proxy: repeat the call once on the
   // previous model (and keep using it this session) instead of failing on the model name.
   if (data && data.error && (model||VISION_MODEL) === VISION_MODEL && tryVisionFallback(data.error)) {
-    data = await post(buildBody(!thinkingParamRejected));
+    body = buildBody(true);
+    data = await thinkingRetry(body, await post(body));
   }
   if (data.error) {
     // Busy / rate-limited / momentary server errors are worth another try (the first Analyze of a
@@ -3152,6 +3199,7 @@ const PHOTO_TYPES_RULE = "PHOTO TYPES - decide what each photo is before you rea
 const SCALE_RULES = "READING A SCALE DISPLAY - kitchen scales use 7-segment LCDs, which are hard to read in photos. The weight is ONLY the clearly formed digits immediately left of the 'g' label.\n"
   + "  - Which segments are the reading: on a BACKLIT LCD (blue, green or white glowing panel) the active digits are DARK, crisp segments on the bright panel; on an LED display they are the BRIGHT ones on a dark panel. Either way they have the STRONGEST contrast.\n"
   + "  - IGNORE ghost digits: faint, low-contrast '18', '188', '1888' or '8888' shapes, usually on the left of the reading, are inactive segments. Never prepend or append them.\n"
+  + "  - A MINUS SIGN lit at the far left (a bar as strong as the digits, e.g. '-47g') is real: the user put the jar or pack on the scale, tared it, and took food OUT. The amount eaten is the number WITHOUT the minus: '-47g' = 47, '-7g' = 7. Put the positive number in scaleDigits and weightG. Ghost '8's between the minus and the digits are still ghosts: '-', ghost '188', active '47', 'g' = 47.\n"
   + "  - Read each active digit left to right: '1','0','5' then 'g' = 105 (not 305, not 1105). Single-digit weights are common for syrups and spices: '6' then 'g' = 6, not 16 or 60.\n"
   + "  - Check the look-alikes segment by segment: '0' vs '6' vs '8' (6 has the middle bar and no top-right segment, 0 has no middle bar, 8 has all seven); '5' vs '6'; '3' vs '9'; '1' is two segments on the right only.\n"
   + "  - Examples: ghost '18' + active '106g' = 106 (NOT 100, 18106 or 1106). Ghost '188' + active '47g' = 47 (NOT 147, 188 or 18847). '1','5','g' = 15 (NOT 6, NOT 51). '1','2','g' = 12 (NOT 21).\n"
@@ -3196,10 +3244,13 @@ const typicalFiberPer100 = name => { const n = String(name || "").toLowerCase();
 // a typical value for that kind of food. Re-save the label with its real fibre row to replace it.
 const labelFiber = p => (p && p.fib != null && p.fib !== "") ? (parseFloat(p.fib) || 0) : typicalFiberPer100(p && p.name);
 const foodNum = (v, lo, hi, d = 0) => { const n = typeof v === "number" ? v : parseFloat(String(v == null ? "" : v).replace(",", ".")); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+// A minus sign is a real reading, not noise: weighing by subtraction (put the jar on, tare, spoon
+// some out) makes the scale show "-47 g" for 47 g taken. Those readings used to be thrown away as
+// invalid, so a jar of sauce or mustard weighed that way came back with no weight at all.
 function parseScaleDigits(v) {
   if (v == null || v === "") return null;
-  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : null;
-  const m = /^\s*(\d+(?:[.,]\d+)?)\s*(?:g|gr|gram|grams)?\s*$/i.exec(String(v));
+  if (typeof v === "number") return Number.isFinite(v) ? Math.abs(v) : null;
+  const m = /^\s*[-−–]?\s*(\d+(?:[.,]\d+)?)\s*(?:g|gr|gram|grams)?\s*$/i.exec(String(v));
   return m ? parseFloat(m[1].replace(",", ".")) : null;
 }
 const FOOD_WEIGHT_SOURCES = ["scale", "package", "description", "estimate"];
@@ -3242,7 +3293,9 @@ function normalizeFoodIngredient(raw, ps) {
   const readings = Array.isArray(raw.scaleReadings) ? raw.scaleReadings.map(parseScaleDigits).filter(v => v != null && v > 0) : [];
   const photos = (Array.isArray(raw.photos) ? raw.photos : raw.photo != null ? [raw.photo] : []).map(Number).filter(n => Number.isInteger(n) && n > 0);
   const legacyText = raw._scaleRead != null && parseScaleDigits(raw._scaleRead) == null ? String(raw._scaleRead).trim() : "";
-  let weightG = foodNum(raw.weightG != null ? raw.weightG : raw.weight, 0, 5000);
+  // a negative weight is a subtraction weighing too (see parseScaleDigits) - the amount is its size
+  const rawW = raw.weightG != null ? raw.weightG : raw.weight;
+  let weightG = foodNum(typeof rawW === "number" ? Math.abs(rawW) : typeof rawW === "string" ? rawW.replace(/^\s*[-−]/, "") : rawW, 0, 5000);
   const count = foodNum(raw.count, 0, 200), unitG = foodNum(raw.unitG, 0, 2000);
   let source = String(raw.weightSource || "").toLowerCase();
   if (!FOOD_WEIGHT_SOURCES.includes(source)) source = digits != null ? "scale" : (count > 0 && unitG > 0 ? "estimate" : "");
@@ -3400,23 +3453,57 @@ async function aFood(imgs, ps, mt, desc, apiKey) {
 // One focused "what does the scale display say" call per photo, all in parallel. Uses the
 // sharper copy kept when the photo was added (img.hires, ~2400 px) when there is one. Never
 // throws: a photo whose read fails just gets null.
-const SCALE_DIGITS_PROMPT = "Look ONLY at the kitchen scale display in this photo, if there is one. Read the weight it shows: the digits immediately before the unit that have the STRONGEST contrast - on a backlit (blue/green/white) LCD they are dark crisp segments on the glowing panel, on an LED display they are bright. Ignore faint ghost segments (low-contrast '18' or '8' shapes, usually to the left of the reading), the tare/zero labels and any numbers printed on packages. Read each digit separately: a 7-segment '1' is two lit segments on the right; '0' and '8' differ only by the middle bar; '6' and '5', '3' and '9' differ by one segment - check them. Do NOT round: 106 is not 100, 269 is not 260.\n"
-  + 'Reply ONLY with JSON: {"scale":true,"digits":106,"unit":"g","confidence":"high"} - confidence high = every digit clearly legible, medium = one digit could be another, low = guessing. No scale display in the photo: {"scale":false}.';
+const SCALE_DIGITS_PROMPT = "Look ONLY at the kitchen scale display in this photo, if there is one. Read the weight it shows: the digits immediately before the unit that have the STRONGEST contrast - on a backlit (blue/green/white) LCD they are dark crisp segments on the glowing panel, on an LED display they are bright. Ignore faint ghost segments (low-contrast '18', '188' or '8' shapes between the left edge and the reading), the tare/zero labels and any numbers printed on packages. A minus sign lit at the far left (as strong as the digits) means the user tared a full jar and took food out: report the number WITHOUT the minus ('-47g' -> 47, '-7g' -> 7). Single-digit readings are common: a lone '7' before the 'g' with only ghost '8's to its left is 7, not 87 or 887. Read each digit separately: a 7-segment '1' is two lit segments on the right; '0' and '8' differ only by the middle bar; '6' and '5', '3' and '9' differ by one segment - check them. Do NOT round: 106 is not 100, 269 is not 260.\n"
+  + 'Reply ONLY with JSON: {"scale":true,"digits":106,"unit":"g","confidence":"high","box":[0.39,0.71,0.60,0.78]} - confidence high = every digit clearly legible, medium = one digit could be another, low = guessing. box = where the display window is, as fractions of the image width and height: [left, top, right, bottom] (0 = left/top edge, 1 = right/bottom edge). No scale display in the photo: {"scale":false}.';
+// A display box the model gave, widened generously (the box can be a little off) and kept on the photo.
+function padScaleBox(b) {
+  if (!Array.isArray(b) || b.length !== 4 || !b.every(v => typeof v === "number" && isFinite(v))) return null;
+  let [x0, y0, x1, y1] = b;
+  if (x0 > 1.5 || y0 > 1.5 || x1 > 1.5 || y1 > 1.5) return null;  // pixels, not fractions
+  if (x1 <= x0 || y1 <= y0) return null;
+  const w = x1 - x0, h = y1 - y0;
+  if (w > 0.8 || h > 0.8) return null;                             // not a display, or already close-up
+  // Models place the box well left-right but often up to ~13% of the photo height too low, so the
+  // vertical margin is the big one.
+  const px = Math.max(w * 0.6, 0.1), py = Math.max(h * 1.5, 0.16);
+  const out = [Math.max(0, x0 - px), Math.max(0, y0 - py), Math.min(1, x1 + px), Math.min(1, y1 + py)];
+  return out[2] - out[0] > 0.02 && out[3] - out[1] > 0.02 ? out : null;
+}
 async function readScaleDisplays(imgs, apiKey) {
   const list = (imgs || []).slice(0, 15);
+  const ask = async data => {
+    const r = await callAI([{type:"text", text:SCALE_DIGITS_PROMPT}, {type:"image", source:{type:"base64", media_type:"image/jpeg", data}}], apiKey, VISION_MODEL, 160);
+    if (!r || r.scale !== true) return {scale:false};
+    const digits = parseScaleDigits(r.digits);
+    const unit = String(r.unit || "g").toLowerCase();
+    if (digits == null || digits <= 0 || !/^(g|gr|ml)$/.test(unit)) return {scale:false};
+    return {scale:true, digits, confidence: ["high","medium","low"].includes(r.confidence) ? r.confidence : "medium", box: r.box};
+  };
   // Two at a time, not all at once: a burst of one main call plus a sharp read per photo could hit
   // the per-minute limit on the very first Analyze. The main analysis runs alongside anyway.
+  // Each photo is read twice: once whole (which also finds the display), then again from a
+  // blown-up crop of just the display. In a whole photo the display is a small patch and a
+  // backlit LCD's faint ghost '8's blur into the real digits (a -47 g read as 42 or 43); close up
+  // they don't. The close-up wins when it reads a scale; the whole-photo read is the fallback.
   const readOne = async img => {
     try {
       const url = img.hires || img.preview;
       if (!url) return null;
-      const data = url.split(",")[1];
-      const r = await callAI([{type:"text", text:SCALE_DIGITS_PROMPT}, {type:"image", source:{type:"base64", media_type:"image/jpeg", data}}], apiKey, VISION_MODEL, 120);
-      if (!r || r.scale !== true) return {scale:false};
-      const digits = parseScaleDigits(r.digits);
-      const unit = String(r.unit || "g").toLowerCase();
-      if (digits == null || digits <= 0 || !/^(g|gr|ml)$/.test(unit)) return {scale:false};
-      return {scale:true, digits, confidence: ["high","medium","low"].includes(r.confidence) ? r.confidence : "medium"};
+      const first = await ask(url.split(",")[1]);
+      if (!first.scale) return first;
+      const box = padScaleBox(first.box);
+      let near = null;
+      if (box) {
+        try {
+          const crop = await cropImageBox(url, box);
+          if (crop) near = await ask(crop.split(",")[1]);
+        } catch {}
+      }
+      if (near && near.scale) {
+        const agree = near.digits === first.digits;
+        return {scale:true, digits: near.digits, confidence: agree ? "high" : near.confidence, _whole: first.digits};
+      }
+      return {scale:true, digits: first.digits, confidence: first.confidence};
     } catch { return null; }
   };
   const out = new Array(list.length).fill(null);
@@ -3432,9 +3519,27 @@ async function readScaleDisplays(imgs, apiKey) {
 function reconcileScaleReads(res, reads) {
   if (!res || !Array.isArray(res.ingredients) || !Array.isArray(reads) || !reads.some(r => r && r.scale)) return res;
   let changed = false;
+  // Which ingredients sit on each photo - a scale reading can only be one ingredient's own weight
+  // when that ingredient is the only thing logged from the photo.
+  const onPhoto = {};
+  res.ingredients.forEach(ing => (Array.isArray(ing._photos) ? ing._photos : []).forEach(p => { onPhoto[p] = (onPhoto[p] || 0) + 1; }));
   const ingredients = res.ingredients.map(ing => {
-    if (ing.weightSource !== "scale" || !Array.isArray(ing._photos) || !ing._photos.length) return ing;
-    const got = ing._photos.map(p => reads[p - 1]);
+    const photos = Array.isArray(ing._photos) && ing._photos.length ? ing._photos
+      : (res.ingredients.length === 1 && reads.length === 1 ? [1] : null);
+    if (!photos) return ing;
+    // The full analysis said it couldn't read the display (a minus reading, a tiny display) and
+    // guessed instead: the focused read of that photo is the real weight.
+    if (ing.weightSource !== "scale") {
+      if (ing.weightSource === "description" || photos.some(p => (onPhoto[p] || 0) > 1)) return ing;
+      const got = photos.map(p => reads[p - 1]);
+      if (got.some(r => !r || !r.scale)) return ing;
+      const sum = Math.round(got.reduce((a, r) => a + r.digits, 0) * 10) / 10;
+      changed = true;
+      return {...ing, weightG: sum, scaleDigits: sum, _scaleRead: String(sum), weightSource: "scale", count: undefined, unitG: undefined,
+        weightUncertain: got.some(r => r.confidence === "low") || undefined,
+        scaleReadings: got.length > 1 ? got.map(r => r.digits) : ing.scaleReadings, _scaleCheck: "corrected", _scaleWas: ing.weightG};
+    }
+    const got = photos.map(p => reads[p - 1]);
     if (got.some(r => !r || !r.scale || r.confidence === "low")) return ing;
     const sum = Math.round(got.reduce((a, r) => a + r.digits, 0) * 10) / 10;
     if (Math.abs(sum - (ing.weightG || 0)) < 0.5) return {...ing, _scaleCheck: "confirmed"};
@@ -7668,6 +7773,10 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
         <span style={{fontSize:T.body,fontWeight:700,color:C.blue}}>{machine.emoji} Cooldown</span>
         <span style={{fontFamily:"monospace",fontSize:12,color:C.muted}}>{fmtTime(elapsed)}</span>
       </div>
+      {/* Way back to the exercises when cooldown was entered by accident (or one more set is
+          wanted): nothing about the cooldown is lost, it is only closed. */}
+      <button onClick={()=>updateAction(s=>({...s, cooldownStarted:false}))} aria-label="Back to exercises"
+        style={{display:"block",marginBottom:10,padding:"6px 12px",borderRadius:R.sm,background:C.bg,border:`1px solid ${C.border}`,color:C.text,cursor:"pointer",fontSize:T.sm,fontWeight:600}}>← Back to exercises</button>
 
       {/* A general countdown for whenever you're just holding something without naming it as a
           routine item first — this sits ABOVE the named-stretch list on purpose: it's the thing
@@ -7925,7 +8034,7 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
                   the session without tapping anything. The active row is skipped — its weight
                   is already in the editable input below. */}
               {ex.weight&&isDone&&new Set((ex.sets||[]).map(s=>String(parseFloat(setWeightOf(s,ex))||0))).size<=1&&<div style={{fontSize:11,fontFamily:"monospace",color:C.muted,marginBottom:2}}>{ex.weight}{ex.unit||"kg"}</div>}
-              {records&&!isSwapped&&<div style={{fontSize:11,color:C.yellow,marginBottom:1}}>🏆 {records.heaviest?`Best ${fmtKg(records.heaviest.weight)} × ${records.heaviest.reps}`:`Best ${records.mostReps.reps} reps`}{records.e1rm?` · est. 1RM ${fmtKg(records.e1rm.value)}`:""}{prSets.some(p=>p.length)?<b style={{color:C.lime}}> · new record today!</b>:null}</div>}
+              {records&&!isSwapped&&<div style={{fontSize:11,color:C.yellow,marginBottom:1}}>🏆 {records.heaviest?`Best ${fmtBestSet(records.heaviest)}`:`Best ${records.mostReps.reps} reps`}{records.e1rm?` · est. 1RM ${fmtKg(records.e1rm.value)}`:""}{prSets.some(p=>p.length)?<b style={{color:C.lime}}> · new record today!</b>:null}</div>}
               {last&&!isDone&&<div style={{fontSize:11,color:C.muted}}>last: {fmtLastPerformance(last,ex.unit)} ({new Date(last.date+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"})})</div>}
               {lib?.note&&!isDone&&<div style={{fontSize:11,color:C.yellow,fontStyle:"italic",marginTop:3}}>📌 {lib.note}</div>}
             </div>
@@ -8660,7 +8769,7 @@ function GymHistoryPanel({gymSessions,setGymSessions,gymExerciseLibrary,setGymEx
     const rec=getExerciseRecords(exerciseFilter,sessions);
     const dfmt=d=>new Date(d+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"2-digit"});
     const recTiles=rec?[
-      rec.heaviest&&["Heaviest set",`${fmtKg(rec.heaviest.weight)} × ${rec.heaviest.reps}`,rec.heaviest.date],
+      rec.heaviest&&["Heaviest set",fmtBestSet(rec.heaviest),rec.heaviest.date],
       rec.e1rm&&["Est. 1-rep max",fmtKg(rec.e1rm.value),rec.e1rm.date],
       rec.mostReps&&["Most reps in a set",`${rec.mostReps.reps}${rec.mostReps.weight>0?` @ ${fmtKg(rec.mostReps.weight)}`:" (bodyweight)"}`,rec.mostReps.date],
       rec.volume&&["Best session volume",`${Math.round(rec.volume.value).toLocaleString()} kg`,rec.volume.date],

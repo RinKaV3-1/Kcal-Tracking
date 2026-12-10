@@ -3559,12 +3559,12 @@ function reconcileScaleReads(res, reads) {
 // from Photo Extras in a meal-prep log. A leaner prompt is a more reliable one.
 async function aExtras(imgs, ps, desc, apiKey) {
   const c = await prepImgs(imgs);
-  const prompt = "Identify each distinct food item shown across these photo(s)" + (desc ? " and this description: \"" + desc + "\"" : "") + ".\n"
+  const prompt = (c.length ? "Identify each distinct food item shown across these photo(s)" + (desc ? " and this description: \"" + desc + "\"" : "") : "There is no photo. Identify each distinct food item in this description: \"" + desc + "\"") + ".\n"
     + "These are a FEW EXTRA items being added alongside an already-logged meal — not a precision scale-by-scale breakdown, so estimate reasonably from what's visible rather than requiring an exact reading.\n"
     + "Known products per 100g (use when a package/brand is recognisable): " + pCtx(ps) + "\n\n"
     + "RULES:\n"
     + "1. List every distinct item — small additions (sauce, garnish, a side) still count. Skip anything that clearly isn't food (packaging, a scale on its own, hands).\n"
-    + "2. weightG: use a scale reading if one is clearly shown (also put it in scaleDigits), otherwise a realistic typical portion for that item. Count only the pieces you can actually SEE - one peeled mandarin is 1, never a pair - and for foods eaten as pieces give count and unitG (grams of ONE piece as eaten) with weightG = count x unitG.\n"
+    + "2. weightG: an amount stated in the description wins (weightSource 'description'; '2 slices' = count 2 and unitG = one slice). Otherwise use a scale reading if one is clearly shown (also put it in scaleDigits), otherwise a realistic typical portion for that item. Count only the pieces you can actually SEE - one peeled mandarin is 1, never a pair - and for foods eaten as pieces give count and unitG (grams of ONE piece as eaten) with weightG = count x unitG.\n"
     + "3. Per item, kcal/protein/carbs/fat MUST be PER-100g reference values (NOT scaled to weight). Use standard reference values for the food unless it is one of the Known products (see CATALOG MATCH).\n"
     + "4. If genuinely nothing food-related is identifiable in the photos, return an empty ingredients array — do not guess an item that isn't there.\n"
     + "5. " + NAME_RULE + "\n"
@@ -3693,7 +3693,24 @@ async function aEstimateFiber(items, apiKey) {
 // Fibre (g) of a meal already in the log that was saved without one: from its ingredients (labels
 // mode, photo meals) via the saved labels, or - for a barcode log ("60g · scanned barcode") - from
 // the product of the same name. 0 when there is nothing to go on (a manual kcal-only entry).
-function mealFiberFromParts(m, products) {
+// Fibre per 100 g of a meal prep, or null when the prep has none recorded (made before fibre was tracked).
+function prepFiber100(p) {
+  if (!p) return null;
+  if (p.per100Fiber != null && p.per100Fiber !== "") return parseFloat(p.per100Fiber) || 0;
+  if (p.totalFiber != null && p.totalFiber !== "" && p.totalWeightG > 0) return (parseFloat(p.totalFiber) || 0) / p.totalWeightG * 100;
+  return null;
+}
+function mealFiberFromParts(m, products, preps) {
+  // Eaten from a meal prep: the grams taken from each prep times that prep's fibre.
+  if (Array.isArray(m.prepUse) && m.prepUse.length && Array.isArray(preps)) {
+    let t = 0, any = false;
+    for (const u of m.prepUse) {
+      const p = preps.find(x => String(x.id) === String(u.prepId)); const f100 = prepFiber100(p);
+      if (f100 == null) continue;
+      any = true; t += f100 * (parseFloat(u.grams) || 0) / 100 / (p.storageFactor || 1);
+    }
+    if (any) return Math.round(t * 10) / 10;
+  }
   if (Array.isArray(m.ingredients) && m.ingredients.length) {
     let t = 0;
     for (const ing of m.ingredients) {
@@ -3711,14 +3728,14 @@ function mealFiberFromParts(m, products) {
 }
 // Go back over the last `days` of logs and give meals that have no fibre yet their fibre.
 // Never touches a meal that already has some. Returns {date: updatedLog} for what changed.
-async function backfillMealFiber(products, days = 60) {
+async function backfillMealFiber(products, days = 60, preps = null) {
   const idx = await store.get("fit_dates", []);
   const changed = {};
   for (const d of (Array.isArray(idx) ? idx : []).slice(0, days)) {
     const log = await store.get(`fit_day_${d}`, null);
     if (!log || !Array.isArray(log.meals)) continue;
     let dirty = false;
-    const meals = log.meals.map(m => { if ((m.fiber || 0) > 0) return m; const fb = mealFiberFromParts(m, products); if (fb > 0) { dirty = true; return {...m, fiber: fb, fiberEst: true}; } return m; });
+    const meals = log.meals.map(m => { if ((m.fiber || 0) > 0) return m; const fb = mealFiberFromParts(m, products, preps); if (fb > 0) { dirty = true; return {...m, fiber: fb, fiberEst: true}; } return m; });
     if (dirty) { const next = {...log, meals}; await store.set(`fit_day_${d}`, next); changed[d] = next; }
   }
   return changed;
@@ -3744,7 +3761,7 @@ async function aEstimateIngredient(name, apiKey) {
     { type:"text", text:"Estimate per-100g macros for this generic food ingredient: \"" + name + "\".\n"
       + "Use standard reference values (USDA-style) for the most likely interpretation.\n"
       + "Reply ONLY with JSON, no explanation:\n"
-      + '{"kcal":0,"p":0,"c":0,"f":0}' }
+      + '{"kcal":0,"p":0,"c":0,"f":0,"fib":0} (fib = dietary fibre g per 100 g)' }
   ], apiKey, TEXT_MODEL, 200);
 }
 
@@ -3862,6 +3879,44 @@ async function aBarcodeFromPhoto(imgs, apiKey) {
   ], apiKey, VISION_MODEL, 200);
   const digits = res?.barcode ? String(res.barcode).replace(/\D/g,"") : null;
   return digits && digits.length>=6 ? digits : null;
+}
+
+// EAN-8 / UPC-A / EAN-13 / GTIN-14 check digit - a misread digit almost always fails it.
+function validGtin(d) {
+  if (!/^\d+$/.test(d || "") || ![8, 12, 13, 14].includes(d.length)) return false;
+  const n = d.split("").map(Number), check = n.pop();
+  const sum = n.reverse().reduce((a, v, i) => a + v * (i % 2 === 0 ? 3 : 1), 0);
+  return (10 - sum % 10) % 10 === check;
+}
+// One camera for meals AND barcodes: a photo added on the Photo tab is checked for being a barcode
+// close-up. The browser's own BarcodeDetector decodes it for free where there is one (Chrome);
+// Safari has none, so a small fast model looks at the photo and reads the digits under the bars,
+// with the sharper model as a second try when the check digit doesn't add up. Returns the digits,
+// or null for anything that isn't a barcode shot (a meal, a package with a barcode somewhere on it).
+const BARCODE_PROBE_PROMPT = "Is this photo a close-up of a product BARCODE - the barcode is the main subject, the user is pointing the camera at it to scan it? A meal, a plate, a kitchen scale or a whole package where a barcode is merely visible somewhere does NOT count. If it is a barcode close-up, read the digits printed under the bars (8, 12 or 13 digits).\n"
+  + 'Reply ONLY with JSON: {"barcode":"5901234123457"} - or {"barcode":null} when it is not a barcode close-up or the digits cannot be read.';
+async function probeBarcode(img, apiKey) {
+  const url = img && (img.hires || img.preview);
+  if (!url) return null;
+  if (typeof window !== "undefined" && "BarcodeDetector" in window) {
+    try {
+      const el = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+      const det = new window.BarcodeDetector({formats:["ean_13","ean_8","upc_a","upc_e"]});
+      const codes = await det.detect(el);
+      // Only a barcode that fills a good part of the frame - not one on a pack in the corner of a meal photo.
+      const big = codes.find(c => c.boundingBox && el.width && c.boundingBox.width / el.width > 0.25);
+      if (big) return String(big.rawValue).replace(/\D/g, "") || null;
+      if (codes.length) return null;
+    } catch {}
+  }
+  const data = (img.preview || url).split(",")[1];
+  const r = await callAI([{type:"text", text:BARCODE_PROBE_PROMPT}, {type:"image", source:{type:"base64", media_type:"image/jpeg", data}}], apiKey, TEXT_MODEL, 60);
+  const digits = r && r.barcode ? String(r.barcode).replace(/\D/g, "") : "";
+  if (!digits) return null;
+  if (validGtin(digits)) return digits;
+  // It is a barcode, but a digit was misread: one more look with the sharper model and photo.
+  const again = await aBarcodeFromPhoto([{...img, preview: img.hires || img.preview}], apiKey).catch(() => null);
+  return again && validGtin(again) ? again : (again || digits);
 }
 
 // Parse a pasted recipe text and/or photo(s) of a recipe (cookbook page, screenshot, note)
@@ -4274,6 +4329,7 @@ function AnalyzeProgress({active, label="Analyzing", photoCount=0}){
     </div>
   </div>);
 }
+function FibChip({val}){return <span style={{fontFamily:"monospace",fontSize:11}}><span style={{color:C.teal}}>{Math.round((val||0)*10)/10}</span><span style={{color:C.muted}}>fib</span></span>;}
 function Chip({val,label,color}){return <span style={{fontFamily:"monospace",fontSize:11}}><span style={{color}}>{Math.round(val)}</span><span style={{color:C.muted}}>{label}</span></span>;}
 
 // Search + category + sort controls shared by every "pick a label" list. Previously each of the
@@ -4482,7 +4538,7 @@ function ImgZone({imgs,setImgs,compact=false,maxPhotos=10}){
     {imgs.length>0&&<div style={{display:"flex",gap:5,flexWrap:"wrap",marginTop:8}}>
       {imgs.map((img,i)=>(<div key={i} style={{position:"relative"}}>
         <img src={img.preview} alt="" style={{width:52,height:52,borderRadius:7,objectFit:"cover",border:`1px solid ${C.border}`}}/>
-        <button onClick={()=>setImgs(p=>p.filter((_,j)=>j!==i))} style={{position:"absolute",top:-5,right:-5,width:17,height:17,borderRadius:"50%",background:C.red,border:"none",color:"#fff",fontSize:10,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>×</button>
+        <button onClick={()=>setImgs(p=>p.filter((_,j)=>j!==i))} aria-label={`Remove photo ${i+1}`} style={{position:"absolute",top:-5,right:-5,width:17,height:17,borderRadius:"50%",background:C.red,border:"none",color:"#fff",fontSize:10,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>×</button>
       </div>))}
     </div>}
   </>);
@@ -4620,6 +4676,8 @@ function EditPrepSheet({prep,onSave,onClose}){
   const [name,setName]=useState(prep.name);const [tK,setTK]=useState(String(prep.totalKcal));const [tP,setTP]=useState(String(prep.totalProtein));const [tC,setTC]=useState(String(prep.totalCarbs));const [tF,setTF]=useState(String(prep.totalFat));const [portions,setPortions]=useState(String(prep.portions));const [remaining,setRemaining]=useState(String(prep.remaining));const [wt,setWt]=useState(String(prep.totalWeightG||""));
   // Remaining grams is the source of truth — let the user edit this directly.
   const [remG,setRemG]=useState(String(Math.round(prep.remainingWeightG??prep.totalWeightG??0)));
+  const fib0=prep.totalFiber!=null&&prep.totalFiber!==""?Math.round(prep.totalFiber*10)/10:(prepFiber100(prep)!=null&&prep.totalWeightG?Math.round(prepFiber100(prep)*prep.totalWeightG/100*10)/10:"");
+  const [tFb,setTFb]=useState(String(fib0));
   const n=parseInt(portions)||1;const save=()=>{
     const pts=parseInt(portions)||1,w=parseFloat(wt)||0;
     const k=parseFloat(tK)||0,p=parseFloat(tP)||0,cv=parseFloat(tC)||0,fat=parseFloat(tF)||0;
@@ -4631,9 +4689,10 @@ function EditPrepSheet({prep,onSave,onClose}){
     onSave({...prep,name,totalKcal:k,totalProtein:p,totalCarbs:cv,totalFat:fat,portions:pts,remaining:remPortions,totalWeightG:w,
       remainingWeightG:remGNum,targetPortions:pts,suggestedG:w?Math.round(w/pts):0,
       per100Kcal:per100k,per100Protein:per100p,per100Carbs:per100c,per100Fat:per100f,
-      portionWeightG:w?Math.round(w/pts):0,perKcal:Math.round(k/pts),perProtein:Math.round(p/pts),perCarbs:Math.round(cv/pts),perFat:Math.round(fat/pts)});
+      portionWeightG:w?Math.round(w/pts):0,perKcal:Math.round(k/pts),perProtein:Math.round(p/pts),perCarbs:Math.round(cv/pts),perFat:Math.round(fat/pts),
+      ...(tFb.trim()!==""?{totalFiber:parseFloat(tFb)||0,per100Fiber:w>0?Math.round((parseFloat(tFb)||0)/w*100*10)/10:0,perFiber:Math.round((parseFloat(tFb)||0)/pts*10)/10,fiberEst:tFb===String(fib0)?prep.fiberEst:undefined}:{})});
   };
-  return(<Sheet onClose={onClose} title="Edit Prep"><div style={{display:"flex",flexDirection:"column",gap:9}}><Field label="Name" value={name} onChange={setName}/><div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9}}><Field label="Total Kcal" value={tK} onChange={setTK} type="number"/><Field label="Total Protein g" value={tP} onChange={setTP} type="number"/><Field label="Total Carbs g" value={tC} onChange={setTC} type="number"/><Field label="Total Fat g" value={tF} onChange={setTF} type="number"/><Field label="Total weight g" value={wt} onChange={setWt} type="number"/><Field label="Total portions" value={portions} onChange={setPortions} type="number"/></div><div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9}}><Field label="Grams remaining" value={remG} onChange={setRemG} type="number" placeholder="0"/><Field label="Portions remaining" value={remaining} onChange={v=>{setRemaining(v);const pts=parseInt(portions)||1;const w=parseFloat(wt)||0;const r=parseInt(v)||0;if(w>0&&pts>0)setRemG(String(Math.round(w*(r/pts))));}} type="number"/></div><div style={{fontSize:10,color:C.muted,marginTop:-3,fontStyle:"italic"}}>💡 Grams is the source of truth. Editing portions auto-updates grams.</div>{parseFloat(tK)>0&&n>0&&(<div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:"10px 14px"}}><div style={{fontSize:11,color:C.muted,marginBottom:4}}>Per portion ({n})</div><div style={{display:"flex",gap:10}}><Chip val={(parseFloat(tK)||0)/n} label="kcal" color={C.lime}/><Chip val={(parseFloat(tP)||0)/n} label="P" color={C.blue}/><Chip val={(parseFloat(tC)||0)/n} label="C" color={C.orange}/><Chip val={(parseFloat(tF)||0)/n} label="F" color={C.purple}/></div></div>)}<div style={{display:"flex",gap:8,marginTop:4}}><button onClick={onClose} style={{flex:1,padding:"11px 0",borderRadius:10,background:C.card,border:`1px solid ${C.border}`,color:C.text,fontWeight:600,cursor:"pointer"}}>Cancel</button><button onClick={save} style={{flex:2,padding:"11px 0",borderRadius:10,background:C.lime,color:"#000",fontWeight:700,border:"none",cursor:"pointer",fontSize:15}}>Save</button></div></div></Sheet>);
+  return(<Sheet onClose={onClose} title="Edit Prep"><div style={{display:"flex",flexDirection:"column",gap:9}}><Field label="Name" value={name} onChange={setName}/><div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9}}><Field label="Total Kcal" value={tK} onChange={setTK} type="number"/><Field label="Total Protein g" value={tP} onChange={setTP} type="number"/><Field label="Total Carbs g" value={tC} onChange={setTC} type="number"/><Field label="Total Fat g" value={tF} onChange={setTF} type="number"/><Field label={prep.fiberEst&&tFb===String(fib0)?"Total fibre g (estimated)":"Total fibre g"} value={tFb} onChange={setTFb} type="number"/><Field label="Total weight g" value={wt} onChange={setWt} type="number"/><Field label="Total portions" value={portions} onChange={setPortions} type="number"/></div><div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9}}><Field label="Grams remaining" value={remG} onChange={setRemG} type="number" placeholder="0"/><Field label="Portions remaining" value={remaining} onChange={v=>{setRemaining(v);const pts=parseInt(portions)||1;const w=parseFloat(wt)||0;const r=parseInt(v)||0;if(w>0&&pts>0)setRemG(String(Math.round(w*(r/pts))));}} type="number"/></div><div style={{fontSize:10,color:C.muted,marginTop:-3,fontStyle:"italic"}}>💡 Grams is the source of truth. Editing portions auto-updates grams.</div>{parseFloat(tK)>0&&n>0&&(<div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:"10px 14px"}}><div style={{fontSize:11,color:C.muted,marginBottom:4}}>Per portion ({n})</div><div style={{display:"flex",gap:10}}><Chip val={(parseFloat(tK)||0)/n} label="kcal" color={C.lime}/><Chip val={(parseFloat(tP)||0)/n} label="P" color={C.blue}/><Chip val={(parseFloat(tC)||0)/n} label="C" color={C.orange}/><Chip val={(parseFloat(tF)||0)/n} label="F" color={C.purple}/></div></div>)}<div style={{display:"flex",gap:8,marginTop:4}}><button onClick={onClose} style={{flex:1,padding:"11px 0",borderRadius:10,background:C.card,border:`1px solid ${C.border}`,color:C.text,fontWeight:600,cursor:"pointer"}}>Cancel</button><button onClick={save} style={{flex:2,padding:"11px 0",borderRadius:10,background:C.lime,color:"#000",fontWeight:700,border:"none",cursor:"pointer",fontSize:15}}>Save</button></div></div></Sheet>);
 }
 
 
@@ -5027,8 +5086,8 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
       ...ing,
       name: prod.name,
       _pinned: true, _estimated: false,
-      _kcal100: prod.kcal, _p100: prod.p, _c100: prod.c, _f100: prod.f,
-      kcal: prod.kcal, protein: prod.p, carbs: prod.c, fat: prod.f,
+      _kcal100: prod.kcal, _p100: prod.p, _c100: prod.c, _f100: prod.f, _fib100: labelFiber(prod),
+      kcal: prod.kcal, protein: prod.p, carbs: prod.c, fat: prod.f, fiber: labelFiber(prod),
     }));
     setSwapIdx(null); setSwapSearch("");
   };
@@ -5048,6 +5107,7 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
         _pinned: true, _estimated: true,
         _kcal100: res.kcal||0, _p100: res.p||0, _c100: res.c||0, _f100: res.f||0,
         kcal: res.kcal||0, protein: res.p||0, carbs: res.c||0, fat: res.f||0,
+        ...(res.fib != null && isFinite(parseFloat(res.fib)) ? { _fib100: parseFloat(res.fib), fiber: parseFloat(res.fib) } : {}),
       }));
     } catch (e) {
       setRowErr(prev => ({...prev, [idx]: String(e.message||e).slice(0,80)}));
@@ -5100,6 +5160,8 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
     const src = ing.weightSource || (digits != null ? "scale" : "");
     const note = ing._scaleNote ? String(ing._scaleNote).replace(/\s*g$/i, "").replace(/[.\s]+$/, "") : "";
     const fmt = n => (Math.round(n * 10) / 10) + " g";
+    const cnt = parseFloat(ing.count) || 0, unit = parseFloat(ing.unitG) || 0;
+    if (ing._userCount && cnt > 0 && unit > 0 && Math.abs(cnt * unit - wG) < 0.6) return { warn: false, text: `${fmtCount(cnt)} × ${fmt(unit)} = ${fmt(wG)}${digits != null ? ` (the scale read ${fmt(digits)})` : ""}.` };
     if (src === "scale" || digits != null) {
       if (Array.isArray(ing.scaleReadings) && ing.scaleReadings.length > 1) return { warn: false, text: `Scale read ${ing.scaleReadings.map(fmt).join(" + ")} = ${fmt(ing.scaleReadings.reduce((a,b)=>a+b,0))} (weighed in ${ing.scaleReadings.length} goes).` };
       if (ing._scaleCheck === "corrected") return { warn: true, text: `Scale read ${fmt(wG)} on a second, closer look (the first pass said ${fmt(ing._scaleWas)}) — please check.` };
@@ -5114,12 +5176,22 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
     if (ing.weightUncertain) return { warn: true, text: "The AI wasn't sure of this weight — please check it." };
     return null;
   };
-  // Pieces (count x one piece) can be corrected with a tap instead of retyping the grams.
+  // One more (or one fewer) of what was detected, with a tap instead of retyping the grams: the
+  // photo showed one slice of cheese but two went on the bread. Pieces step by one piece; anything
+  // else steps by the whole amount first detected (a weighed 30 g of cheese -> 60 g, 90 g...).
+  const portionUnit = x => {
+    const u = parseFloat(x.unitG) || 0, c = parseFloat(x.count) || 0;
+    if (u > 0 && c > 0) return u;
+    const w = parseFloat(x.weightG) || 0;
+    return w > 0 ? w / (c > 0 ? c : 1) : 0;
+  };
   const bumpCount = (idx, delta) => setIngredients(p => p.map((x, j) => {
     if (j !== idx) return x;
-    const unit = parseFloat(x.unitG) || 0;
+    const unit = portionUnit(x);
+    if (!(unit > 0)) return x;
     const count = Math.max(1, Math.round(((parseFloat(x.count) || 1) + delta) * 2) / 2);
-    return unit > 0 ? { ...x, count, weightG: String(Math.round(count * unit)), weightSource: x.weightSource === "scale" ? x.weightSource : "estimate" } : x;
+    const keepSource = x.weightSource === "scale" || x.weightSource === "description" || x.weightSource === "package";
+    return { ...x, count, unitG: Math.round(unit * 10) / 10, weightG: String(Math.round(count * unit * 10) / 10), _userCount: true, weightSource: keepSource ? x.weightSource : "estimate" };
   }));
 
   // Detect AI defaulting: if 2+ ingredients (excluding scoops/single-serve) share an
@@ -5166,11 +5238,11 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
                   {ing._readName&&<div style={{fontSize:9.5,marginTop:2,color:C.muted}}>The pack reads “{ing._readName}”.</div>}
                   {m.dryG!=null&&<div style={{fontSize:9.5,marginTop:2,color:C.orange}}>Weighed {ing._cooked.label.toLowerCase()}: {Math.round(parseFloat(ing.weightG)||0)} g ≈ {m.dryG} g {ing._cooked.factor>=1?"dry":"raw"} on the label.</div>}
                   {m.source==="label"&&<div style={{marginTop:5}}><CookedSwitch prod={{name:m.matched}} value={ing._cooked||null} grams={ing.weightG} onChange={v=>setIngredients(p=>p.map((x,j)=>j!==i?x:{...x,_cooked:v||undefined}))}/></div>}
-                  {parseFloat(ing.unitG)>0&&parseFloat(ing.count)>0&&ing.weightSource!=="scale"&&(<div style={{display:"flex",alignItems:"center",gap:7,marginTop:5}}>
-                    <button type="button" onClick={()=>bumpCount(i,-1)} disabled={(parseFloat(ing.count)||1)<=1} aria-label={`Fewer pieces of ${ing.name}`} style={{padding:'0 9px',minHeight:26,borderRadius:6,background:'none',border:`1px solid ${C.border}`,color:C.text,fontSize:15,lineHeight:1,cursor:'pointer'}}>−</button>
-                    <span style={{fontSize:11,color:C.text,fontFamily:"monospace"}}>{ing.count} × ≈{Math.round(parseFloat(ing.unitG))} g each</span>
-                    <button type="button" onClick={()=>bumpCount(i,1)} aria-label={`More pieces of ${ing.name}`} style={{padding:'0 9px',minHeight:26,borderRadius:6,background:'none',border:`1px solid ${C.border}`,color:C.text,fontSize:15,lineHeight:1,cursor:'pointer'}}>+</button>
-                  </div>)}
+                  {portionUnit(ing)>0&&(()=>{const pieces=parseFloat(ing.unitG)>0&&parseFloat(ing.count)>0;const cnt=parseFloat(ing.count)||1;const u=portionUnit(ing);const btn={minWidth:34,minHeight:32,padding:'0 9px',borderRadius:7,background:'none',border:`1px solid ${C.border}`,color:C.text,fontSize:16,lineHeight:1,cursor:'pointer'};return(<div style={{display:"flex",alignItems:"center",gap:7,marginTop:6}}>
+                    <button type="button" onClick={()=>bumpCount(i,-1)} disabled={cnt<=1} aria-label={pieces?`One piece less of ${ing.name}`:`One portion less of ${ing.name}`} style={{...btn,opacity:cnt<=1?0.4:1}}>−</button>
+                    <span style={{fontSize:11,color:C.text,fontFamily:"monospace"}}>{fmtCount(cnt)} × {pieces?"≈":""}{Math.round(u*10)/10} g{pieces?" each":""}</span>
+                    <button type="button" onClick={()=>bumpCount(i,1)} aria-label={pieces?`One more piece of ${ing.name}`:`One more portion of ${ing.name}`} style={{...btn,borderColor:C.lime+"80",color:C.lime}}>+</button>
+                  </div>);})()}
                   {(()=>{const sugg=(!m.matched&&!ing._pinned&&!ing._canteen)?suggestFoodMatches(ing._matchDoubt||ing.name,products,3):[];return sugg.length>0?(<div style={{display:"flex",gap:5,flexWrap:"wrap",marginTop:6,alignItems:"center"}}>
                     <span style={{fontSize:9.5,color:C.muted}}>Did you mean:</span>
                     {sugg.map(sp=>(<button key={sp.name} type="button" onClick={()=>swapWith(i,sp)} style={{padding:"3px 9px",borderRadius:10,background:C.orange+"15",border:`1px solid ${C.orange}40`,color:C.orange,fontSize:10.5,cursor:"pointer",maxWidth:"100%",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{sp.name}</button>))}
@@ -5326,7 +5398,7 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
               <button onClick={()=>setAddPickedProd(null)} style={{flex:1,padding:"7px 0",borderRadius:6,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>← Back</button>
               <button onClick={()=>{
                 const g=parseFloat(addPickedG)||0;if(g<=0)return;
-                setIngredients(p=>[...p,{name:addPickedProd.name,weightG:String(g),kcal:addPickedProd.kcal,protein:addPickedProd.p,carbs:addPickedProd.c,fat:addPickedProd.f,_pinned:true,_kcal100:addPickedProd.kcal,_p100:addPickedProd.p,_c100:addPickedProd.c,_f100:addPickedProd.f}]);
+                setIngredients(p=>[...p,{name:addPickedProd.name,weightG:String(g),kcal:addPickedProd.kcal,protein:addPickedProd.p,carbs:addPickedProd.c,fat:addPickedProd.f,_pinned:true,_kcal100:addPickedProd.kcal,_p100:addPickedProd.p,_c100:addPickedProd.c,_f100:addPickedProd.f,_fib100:labelFiber(addPickedProd),fiber:labelFiber(addPickedProd)}]);
                 setAddMode(null);setAddPickedProd(null);setAddPickedG("");
               }} disabled={!parseFloat(addPickedG)} style={{flex:2,padding:"7px 0",borderRadius:6,background:parseFloat(addPickedG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(addPickedG)?"pointer":"default",fontSize:12}}>+ Add ingredient</button>
             </div>
@@ -5362,7 +5434,7 @@ function IngredientConfirmPanel({ingredients, setIngredients, products, onConfir
       </div>
       <div style={{display:"flex",gap:8}}>
         <button onClick={onSkip} style={{flex:1,padding:"10px 0",borderRadius:10,background:C.card,border:`1px solid ${C.border}`,color:C.text,fontWeight:600,cursor:"pointer",fontSize:T.body}}>Skip</button>
-        <button onClick={() => onConfirm(ingredients, totals)} style={{flex:2,padding:"10px 0",borderRadius:10,background:C.lime,border:"none",color:"#000",fontWeight:700,cursor:"pointer",fontSize:T.body}}>{confirmLabel}</button>
+        <button onClick={() => onConfirm(ingredients, totals, ingredients.map(macrosFor))} style={{flex:2,padding:"10px 0",borderRadius:10,background:C.lime,border:"none",color:"#000",fontWeight:700,cursor:"pointer",fontSize:T.body}}>{confirmLabel}</button>
       </div>
     </div>
   );
@@ -5596,7 +5668,7 @@ function PrepEatPanel({activePreps,setMealPreps,mealType,onAdd,onClose,products,
                   ? `pc · ${gramsForSelected(prep,selected[prep.id],"portions")}g`
                   : "g"}
               </span>
-              {(()=>{const g=gramsForSelected(prep,selected[prep.id],portionMode[prep.id]||"g");const pv=g>0?macrosForPrep(prep,g):{};return g>0&&(<div style={{display:"flex",gap:8}}><Chip val={pv.kcal||0} label="kcal" color={C.lime}/><Chip val={pv.protein||0} label="P" color={C.blue}/><Chip val={pv.carbs||0} label="C" color={C.orange}/><Chip val={pv.fat||0} label="F" color={C.purple}/></div>);})()}
+              {(()=>{const g=gramsForSelected(prep,selected[prep.id],portionMode[prep.id]||"g");const pv=g>0?macrosForPrep(prep,g):{};return g>0&&(<div style={{display:"flex",gap:8}}><Chip val={pv.kcal||0} label="kcal" color={C.lime}/><Chip val={pv.protein||0} label="P" color={C.blue}/><Chip val={pv.carbs||0} label="C" color={C.orange}/><Chip val={pv.fat||0} label="F" color={C.purple}/>{(pv.fiber||0)>0&&<FibChip val={pv.fiber}/>}</div>);})()}
             </div>
           </div>)}
         </div>);
@@ -5608,13 +5680,14 @@ function PrepEatPanel({activePreps,setMealPreps,mealType,onAdd,onClose,products,
       {extras.length>0&&<div style={{display:"flex",flexDirection:"column",gap:5,marginBottom:8}}>
         {extras.map((e,i)=>(<div key={e.id} style={{background:C.faint,border:`1px solid ${C.border}`,borderRadius:8,padding:"8px 11px",display:"flex",alignItems:"center",gap:8}}>
           <div style={{flex:1,minWidth:0}}>
-            <div style={{fontSize:12,color:C.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{e.source==="label"?"🏷️ ":e.source==="photo"?"📸 ":"✎ "}{e.name||"unnamed"}</div>
+            <div style={{fontSize:12,color:C.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{e.source==="label"?"🏷️ ":e.source==="photo"?"📸 ":e.source==="desc"?"💬 ":"✎ "}{e.name||"unnamed"}</div>
             <div style={{display:"flex",gap:8,marginTop:2}}>
               {e.weightG>0&&<span style={{fontSize:10,color:C.muted,fontFamily:"monospace"}}>{Math.round(e.weightG)}g</span>}
               <span style={{fontSize:10,color:C.lime,fontFamily:"monospace"}}>{Math.round(e.kcal||0)} kcal</span>
               <span style={{fontSize:10,color:C.blue,fontFamily:"monospace"}}>{Math.round(e.protein||0)}P</span>
               <span style={{fontSize:10,color:C.orange,fontFamily:"monospace"}}>{Math.round(e.carbs||0)}C</span>
               <span style={{fontSize:10,color:C.purple,fontFamily:"monospace"}}>{Math.round(e.fat||0)}F</span>
+              {(e.fiber||0)>0&&<span style={{fontSize:10,color:C.teal,fontFamily:"monospace"}}>{Math.round(e.fiber*10)/10}fib</span>}
             </div>
           </div>
           <button onClick={()=>setExtras(p=>p.filter((_,j)=>j!==i))} style={{background:"none",border:"none",color:C.faint,fontSize:15,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button>
@@ -5622,8 +5695,8 @@ function PrepEatPanel({activePreps,setMealPreps,mealType,onAdd,onClose,products,
       </div>}
       {!extrasMode&&<div style={{display:"flex",gap:6}}>
         <button onClick={()=>{setExtrasMode("pick");setPickSearch("");setPickedProd(null);setPickedG("");}} style={{flex:1,padding:"8px 0",borderRadius:8,background:"none",border:`1px dashed ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>🏷️ Pick label</button>
-        <button onClick={()=>{setExtrasMode("photo");setPhotoImgs([]);setPhotoIngs(null);setPhotoErr(null);setPhotoDesc("");}} style={{flex:1,padding:"8px 0",borderRadius:8,background:"none",border:`1px dashed ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>📸 Photo</button>
-        <button onClick={()=>{setExtrasMode("manual");setManualForm({name:"",kcal:"",protein:"",carbs:"",fat:"",weightG:""});}} style={{flex:1,padding:"8px 0",borderRadius:8,background:"none",border:`1px dashed ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>✎ Manual</button>
+        <button onClick={()=>{setExtrasMode("photo");setPhotoImgs([]);setPhotoIngs(null);setPhotoErr(null);setPhotoDesc("");}} style={{flex:1,padding:"8px 0",borderRadius:8,background:"none",border:`1px dashed ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>📸 Photo / describe</button>
+        <button onClick={()=>{setExtrasMode("manual");setManualForm({name:"",kcal:"",protein:"",carbs:"",fat:"",fiber:"",weightG:""});}} style={{flex:1,padding:"8px 0",borderRadius:8,background:"none",border:`1px dashed ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>✎ Manual</button>
       </div>}
       {extrasMode==="pick"&&<div style={{background:C.faint,borderRadius:10,padding:"10px 12px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
@@ -5654,24 +5727,24 @@ function PrepEatPanel({activePreps,setMealPreps,mealType,onAdd,onClose,products,
           </div>
           <div style={{display:"flex",gap:6}}>
             <button onClick={()=>setPickedProd(null)} style={{flex:1,padding:"7px 0",borderRadius:6,background:"none",border:`1px solid ${C.border}`,color:C.muted,cursor:"pointer",fontSize:11}}>← Back</button>
-            <button onClick={()=>{const g=parseFloat(pickedG)||0;if(g<=0)return;const s=g/100;setExtras(p=>[...p,{id:Date.now(),source:"label",name:pickedProd.name,weightG:g,kcal:pickedProd.kcal*s,protein:pickedProd.p*s,carbs:pickedProd.c*s,fat:pickedProd.f*s}]);setExtrasMode(null);setPickedProd(null);setPickedG("");}} disabled={!parseFloat(pickedG)} style={{flex:2,padding:"7px 0",borderRadius:6,background:parseFloat(pickedG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(pickedG)?"pointer":"default",fontSize:12}}>Add Extra</button>
+            <button onClick={()=>{const g=parseFloat(pickedG)||0;if(g<=0)return;const s=g/100;setExtras(p=>[...p,{id:Date.now(),source:"label",name:pickedProd.name,weightG:g,kcal:pickedProd.kcal*s,protein:pickedProd.p*s,carbs:pickedProd.c*s,fat:pickedProd.f*s,fiber:labelFiber(pickedProd)*s}]);setExtrasMode(null);setPickedProd(null);setPickedG("");}} disabled={!parseFloat(pickedG)} style={{flex:2,padding:"7px 0",borderRadius:6,background:parseFloat(pickedG)?C.lime:C.faint,border:"none",color:"#000",fontWeight:700,cursor:parseFloat(pickedG)?"pointer":"default",fontSize:12}}>Add Extra</button>
           </div>
         </div>)}
       </div>}
       {extrasMode==="photo"&&<div style={{background:C.faint,borderRadius:10,padding:"10px 12px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
-          <span style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase"}}>Photo extras</span>
+          <span style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase"}}>Photo or description</span>
           <button onClick={()=>{setExtrasMode(null);setPhotoIngs(null);setPhotoImgs([]);}} style={{fontSize:11,color:C.muted,background:"none",border:"none",cursor:"pointer"}}>✕</button>
         </div>
         {!photoIngs?(<>
           <ImgZone imgs={photoImgs} setImgs={setPhotoImgs} compact maxPhotos={15}/>
-          <textarea value={photoDesc} onChange={e=>setPhotoDesc(e.target.value)} rows={1} placeholder="Optional description (e.g. 'green beans 100g + soy sauce')" style={{width:"100%",boxSizing:"border-box",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,padding:"7px 10px",color:C.text,fontSize:12,outline:"none",resize:"none",marginTop:7,fontFamily:"inherit"}}/>
+          <textarea value={photoDesc} onChange={e=>setPhotoDesc(e.target.value)} rows={2} aria-label="Describe the extra" placeholder="Describe it (e.g. 'green beans 100g + soy sauce', '2 slices of cheddar') — a photo is optional" style={{width:"100%",boxSizing:"border-box",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,padding:"7px 10px",color:C.text,fontSize:12,outline:"none",resize:"none",marginTop:7,fontFamily:"inherit"}}/>
           {photoErr&&<div style={{background:"#1e0a0a",border:"1px solid #5a1a1a",borderRadius:6,padding:"6px 9px",fontSize:11,color:"#ff8080",marginTop:7,wordBreak:"break-word"}}>{photoErr}</div>}
-          {photoImgs.length>0&&<button onClick={async()=>{setPhotoLoading(true);setPhotoErr(null);try{const r=await aExtras(photoImgs,products,photoDesc,apiKey);if(r?.ingredients?.length){setPhotoIngs(r.ingredients);}else{setPhotoErr("No ingredients detected — try a clearer photo or use Manual.");}}catch(e){setPhotoErr(String(e.message||e));}setPhotoLoading(false);}} disabled={photoLoading} style={{width:"100%",padding:"9px 0",borderRadius:8,background:photoLoading?C.faint:C.blue,color:"#000",fontWeight:700,border:"none",cursor:photoLoading?"default":"pointer",fontSize:12,marginTop:8}}>{photoLoading?"Analyzing…":"🔍 Analyze"}</button>}
+          {(photoImgs.length>0||photoDesc.trim())&&<button onClick={async()=>{setPhotoLoading(true);setPhotoErr(null);try{const r=await aExtras(photoImgs,products,photoDesc.trim(),apiKey);if(r?.ingredients?.length){setPhotoIngs(r.ingredients);}else{setPhotoErr(photoImgs.length?"No ingredients detected — try a clearer photo or use Manual.":"Couldn't work out a food from that — add a little more detail (e.g. '30 g cheddar').");}}catch(e){setPhotoErr(String(e.message||e));}setPhotoLoading(false);}} disabled={photoLoading} style={{width:"100%",padding:"9px 0",borderRadius:8,background:photoLoading?C.faint:C.blue,color:"#000",fontWeight:700,border:"none",cursor:photoLoading?"default":"pointer",fontSize:12,marginTop:8}}>{photoLoading?"Analyzing…":photoImgs.length?"🔍 Analyze":"🔍 Estimate from description"}</button>}
           <AnalyzeProgress active={photoLoading} photoCount={photoImgs.length}/>
         </>):(<>
           <div style={{fontSize:11,color:C.muted,marginBottom:7}}>Confirm what was detected — adjust weights as needed:</div>
-          <IngredientConfirmPanel ingredients={photoIngs} setIngredients={setPhotoIngs} products={products} apiKey={apiKey} confirmLabel="Add These Extras" onSkip={()=>{setExtrasMode(null);setPhotoIngs(null);setPhotoImgs([]);}} onConfirm={(ings)=>{const newExtras=ings.filter(i=>parseFloat(i.weightG)>0).map(i=>{const g=parseFloat(i.weightG)||0;const s=g/100;return{id:Date.now()+Math.random(),source:"photo",name:i.name||"extra",weightG:g,kcal:(i.kcal||i._kcal100||0)*s,protein:(i.protein||i._p100||0)*s,carbs:(i.carbs||i._c100||0)*s,fat:(i.fat||i._f100||0)*s};});setExtras(p=>[...p,...newExtras]);setExtrasMode(null);setPhotoIngs(null);setPhotoImgs([]);}}/>
+          <IngredientConfirmPanel ingredients={photoIngs} setIngredients={setPhotoIngs} products={products} apiKey={apiKey} confirmLabel="Add These Extras" onSkip={()=>{setExtrasMode(null);setPhotoIngs(null);setPhotoImgs([]);}} onConfirm={(ings,_t,per)=>{const newExtras=ings.map((i,k)=>[i,(per||[])[k]]).filter(([i])=>parseFloat(i.weightG)>0).map(([i,m])=>{const g=parseFloat(i.weightG)||0;const s=g/100;return m?{id:Date.now()+Math.random(),source:photoImgs.length?"photo":"desc",name:i.name||"extra",weightG:g,kcal:m.kcal,protein:m.protein,carbs:m.carbs,fat:m.fat,fiber:m.fiber||0}:{id:Date.now()+Math.random(),source:photoImgs.length?"photo":"desc",name:i.name||"extra",weightG:g,kcal:(i.kcal||i._kcal100||0)*s,protein:(i.protein||i._p100||0)*s,carbs:(i.carbs||i._c100||0)*s,fat:(i.fat||i._f100||0)*s,fiber:(i._fib100??i.fiber??0)*s};});setExtras(p=>[...p,...newExtras]);setExtrasMode(null);setPhotoIngs(null);setPhotoImgs([]);}}/>
         </>)}
       </div>}
       {extrasMode==="manual"&&<div style={{background:C.faint,borderRadius:10,padding:"10px 12px"}}>
@@ -5685,15 +5758,16 @@ function PrepEatPanel({activePreps,setMealPreps,mealType,onAdd,onClose,products,
           <Field label="Protein g" value={manualForm.protein} onChange={v=>setManualForm(p=>({...p,protein:v}))} type="number" placeholder="0"/>
           <Field label="Carbs g" value={manualForm.carbs} onChange={v=>setManualForm(p=>({...p,carbs:v}))} type="number" placeholder="0"/>
           <Field label="Fat g" value={manualForm.fat} onChange={v=>setManualForm(p=>({...p,fat:v}))} type="number" placeholder="0"/>
+          <Field label="Fibre g" value={manualForm.fiber||""} onChange={v=>setManualForm(p=>({...p,fiber:v}))} type="number" placeholder="0"/>
         </div>
-        <button onClick={()=>{const k=parseFloat(manualForm.kcal)||0,p=parseFloat(manualForm.protein)||0,c=parseFloat(manualForm.carbs)||0,fv=parseFloat(manualForm.fat)||0;if(k===0&&p===0&&c===0&&fv===0)return;setExtras(prev=>[...prev,{id:Date.now(),source:"manual",name:manualForm.name||"extra",weightG:0,kcal:k,protein:p,carbs:c,fat:fv}]);setExtrasMode(null);}} style={{width:"100%",padding:"9px 0",borderRadius:8,background:C.lime,color:"#000",fontWeight:700,border:"none",cursor:"pointer",fontSize:12,marginTop:8}}>Add Extra</button>
+        <button onClick={()=>{const k=parseFloat(manualForm.kcal)||0,p=parseFloat(manualForm.protein)||0,c=parseFloat(manualForm.carbs)||0,fv=parseFloat(manualForm.fat)||0,fb=parseFloat(manualForm.fiber)||0;if(k===0&&p===0&&c===0&&fv===0)return;setExtras(prev=>[...prev,{id:Date.now(),source:"manual",name:manualForm.name||"extra",weightG:0,kcal:k,protein:p,carbs:c,fat:fv,fiber:fb}]);setExtrasMode(null);}} style={{width:"100%",padding:"9px 0",borderRadius:8,background:C.lime,color:"#000",fontWeight:700,border:"none",cursor:"pointer",fontSize:12,marginTop:8}}>Add Extra</button>
       </div>}
     </div>
 
     {/* Total preview */}
     {(Object.keys(selected).length>0||extras.length>0)&&<div style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:10,padding:"10px 14px",marginBottom:10}}>
       <div style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase",marginBottom:5}}>Total</div>
-      <div style={{display:"flex",gap:10}}><Chip val={Math.round(grandTotals.kcal)} label="kcal" color={C.lime}/><Chip val={Math.round(grandTotals.protein)} label="P" color={C.blue}/><Chip val={Math.round(grandTotals.carbs)} label="C" color={C.orange}/><Chip val={Math.round(grandTotals.fat)} label="F" color={C.purple}/></div>
+      <div style={{display:"flex",gap:10}}><Chip val={Math.round(grandTotals.kcal)} label="kcal" color={C.lime}/><Chip val={Math.round(grandTotals.protein)} label="P" color={C.blue}/><Chip val={Math.round(grandTotals.carbs)} label="C" color={C.orange}/><Chip val={Math.round(grandTotals.fat)} label="F" color={C.purple}/><FibChip val={grandTotals.fiber||0}/></div>
     </div>}
 
     {logErr&&<div style={{background:"#1e0a0a",border:"1px solid #5a1a1a",borderRadius:8,padding:"8px 12px",fontSize:12,color:"#ff8080",marginBottom:10,wordBreak:"break-word"}}>{logErr}</div>}
@@ -5769,6 +5843,12 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
   const [ingredients,setIngredients]=useState(null); // detected ingredients for confirmation
   const [ingConfirmed,setIngConfirmed]=useState(false); // when true, ingredients exist but user has moved past panel
   const analyze=async()=>{setLoading(true);setErr(null);setIngConfirmed(false);try{
+    if(imgs.length===1&&probeRef.current.promise&&!probeRef.current.dismissed){
+      probeRef.current.analyzing=true;
+      const code=await probeRef.current.promise;
+      probeRef.current.analyzing=false;
+      if(code&&!probeRef.current.dismissed){setLoading(false);openBarcodeFromPhoto(code);return;}
+    }
     const res=await aFood(imgs,products,mt,desc,apiKey);
     // The user can forget to flip From labels → Eating Out. The description keyword check has
     // already covered typed text; this covers photos (branded packaging, a menu screenshot):
@@ -5855,6 +5935,27 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
   // → log flow (same component the global Quick Log FAB uses) that either logs directly or is
   // backed out of, never a multi-step form living inside this one's own mode machinery.
   const [showBarcode,setShowBarcode]=useState(false);
+  // One camera for meals and barcodes: a single photo on the Photo tab is checked in the background
+  // for being a barcode close-up (probeBarcode). If it is, the barcode lookup opens on its own -
+  // no separate "scan a barcode" mode to pick first. Closing that sheet keeps the photo, and the
+  // check is not repeated for it, so Analyze then treats it as a meal photo.
+  const [barcodeCode,setBarcodeCode]=useState(null);
+  const [bcChecking,setBcChecking]=useState(false);
+  const probeRef=useRef({key:null,promise:null,dismissed:false});
+  const openBarcodeFromPhoto=code=>{setBarcodeCode(code);setShowBarcode(true);};
+  useEffect(()=>{
+    if(mode!=="photos"||result||!mealAnalysisOn||imgs.length!==1){if(imgs.length!==1){probeRef.current={key:null,promise:null,dismissed:false};setBcChecking(false);}return;}
+    const img=imgs[0];const key=(img.preview||"").length+":"+(img.preview||"").slice(-48);
+    if(probeRef.current.key===key)return;
+    const promise=probeBarcode(img,apiKey).catch(()=>null);
+    probeRef.current={key,promise,dismissed:false};
+    setBcChecking(true);
+    promise.then(code=>{
+      if(probeRef.current.key!==key)return;
+      setBcChecking(false);
+      if(code&&!probeRef.current.dismissed&&!probeRef.current.analyzing)openBarcodeFromPhoto(code);
+    });
+  },[imgs,mode,result,mealAnalysisOn]);
   // From labels ↔ Eating Out follows the description automatically until the user picks a side
   // themselves (mtTouched) — so "Hesburger tortillas and fries" flips to Eating Out without the
   // toggle having to be remembered, and an explicit tap on either button is never overridden.
@@ -5873,7 +5974,7 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
       <button key={m} onClick={()=>{setMode(m);setResult(null);}} aria-label={m==="quick"?"Recent and favourites":undefined}
         style={{flex:m==="photos"?2:1,minWidth:60,padding:"8px 4px",borderRadius:10,border:`1px solid ${mode===m?C.lime:C.border}`,background:mode===m?`${C.lime}20`:C.card,color:mode===m?C.lime:C.muted,fontWeight:mode===m?700:500,cursor:"pointer",fontSize:11}}>{lbl}</button>
     ))}</div>
-    {showBarcode&&<BarcodeScanSheet onAdd={onAdd} onAddKeepOpen={onAddKeepOpen||onAdd} onClose={()=>setShowBarcode(false)} onFinish={onClose} onPickLabels={()=>{setShowBarcode(false);setMode("labels");setResult(null);}} apiKey={apiKey}/>}
+    {showBarcode&&<BarcodeScanSheet initialCode={barcodeCode} onAdd={onAdd} onAddKeepOpen={onAddKeepOpen||onAdd} onClose={()=>{setShowBarcode(false);if(barcodeCode){probeRef.current.dismissed=true;setBarcodeCode(null);}}} onFinish={onClose} onPickLabels={()=>{setShowBarcode(false);setBarcodeCode(null);setMode("labels");setResult(null);}} apiKey={apiKey}/>}
     {/* ── Quick pick: Recent + Favourites ── opened from the "⭐ Recent" tab. Frequently-eaten items
         are one tap to log again instead of re-running Photos/Labels for the same chicken-and-rice
         bowl for the third time this week. */}
@@ -5964,8 +6065,8 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
         <button onClick={()=>{const tot=lblItems.reduce((a,b)=>({kcal:a.kcal+b.kcal,protein:a.protein+b.protein,carbs:a.carbs+b.carbs,fat:a.fat+b.fat,fiber:a.fiber+(b.fiber||0)}),{kcal:0,protein:0,carbs:0,fat:0,fiber:0});const name=lblItems.length===1?lblItems[0].name:lblItems.map(l=>l.name.split(" ")[0]).join(" + ");const ings=lblItems.map(l=>({name:l.name,weightG:String(Math.round(l.weightG)),kcal:l.kcal/l.weightG*100,protein:l.protein/l.weightG*100,carbs:l.carbs/l.weightG*100,fat:l.fat/l.weightG*100}));onAdd({id:Date.now(),mealType,name,kcal:Math.round(tot.kcal),protein:Math.round(tot.protein*10)/10,carbs:Math.round(tot.carbs*10)/10,fat:Math.round(tot.fat*10)/10,fiber:Math.round(tot.fiber*10)/10,ingredients:ings,notes:lblItems.map(l=>l.name+" "+Math.round(l.weightG)+"g"+(l.cookedG?` (weighed ${Math.round(l.cookedG)}g ${String(l.cookedHow||"cooked").toLowerCase()})`:"")).join(", "),time:new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})});}} style={{width:"100%",padding:"12px 0",borderRadius:10,background:C.lime,color:"#000",fontWeight:800,border:"none",cursor:"pointer",fontSize:15}}>Log Meal ({lblItems.length} item{lblItems.length!==1?"s":""})</button>
       </div>);})()}
     </div>)}
-    {mode==="photos"&&!result&&(
-      <button onClick={()=>setShowBarcode(true)} style={{width:"100%",padding:"12px 0",minHeight:48,borderRadius:10,background:`${C.lime}14`,border:`1px solid ${C.lime}55`,color:C.lime,fontWeight:700,fontSize:T.body,marginBottom:12}}>📷 Scan a barcode instead</button>
+    {mode==="photos"&&!result&&!mealAnalysisOn&&(
+      <button onClick={()=>{setBarcodeCode(null);setShowBarcode(true);}} style={{width:"100%",padding:"12px 0",minHeight:48,borderRadius:10,background:`${C.lime}14`,border:`1px solid ${C.lime}55`,color:C.lime,fontWeight:700,fontSize:T.body,marginBottom:12}}>📷 Scan a barcode</button>
     )}
     {mode==="photos"&&!mealAnalysisOn&&(
       <div style={{background:C.bg,border:`1px dashed ${C.border}`,borderRadius:10,padding:"16px",textAlign:"center"}}>
@@ -5980,6 +6081,10 @@ function AddMealSheet({products,mealPreps,setMealPreps,onAdd,onAddKeepOpen,onClo
         <textarea value={desc} onChange={e=>setDesc(e.target.value)} rows={2} placeholder={mt==="canteen"?"e.g. Hesburger chicken tortilla and fries — attach a screenshot of the venue's nutrition page for exact numbers":"e.g. Overnight oats with banana and peanut butter"} style={{width:"100%",boxSizing:"border-box",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 11px",color:C.text,fontSize:T.body,outline:"none",resize:"none",fontFamily:"inherit"}}/>
       </div>
       <ImgZone imgs={imgs} setImgs={setImgs} maxPhotos={15}/>
+      <div style={{fontSize:T.label,color:C.muted,marginTop:6,lineHeight:1.45}}>
+        {bcChecking?"🔎 Checking whether this is a barcode…":"📷 Photograph a meal, or just a product's barcode — a barcode is recognised and looked up automatically."}
+        {" "}<button type="button" onClick={()=>{setBarcodeCode(null);setShowBarcode(true);}} style={{background:"none",border:"none",padding:0,color:C.lime,fontSize:T.label,textDecoration:"underline",cursor:"pointer"}}>Type a barcode number</button>
+      </div>
       {err&&<div style={{background:"#1e0a0a",border:"1px solid #5a1a1a",borderRadius:8,padding:"8px 12px",fontSize:12,color:"#ff8080",margin:"8px 0",wordBreak:"break-word"}}>
         {err.friendly||String(err)}
         {err.detail&&<details style={{marginTop:4}}><summary style={{cursor:"pointer",color:"#ff8080cc",fontSize:10}}>Details</summary><div style={{marginTop:3,fontFamily:"monospace",fontSize:10,opacity:0.85}}>{err.detail}</div></details>}
@@ -6207,7 +6312,7 @@ function BarcodeCapture({onCode, apiKey}){
 // (up to 250 g), and only then 100 g.
 const barcodeDefaultGrams = p => p ? String(p.servingG > 0 ? p.servingG : (p.packSizeG > 0 && p.packSizeG <= 250 ? p.packSizeG : 100)) : "100";
 const barcodeUnit = p => p ? (p.servingG > 0 ? {g:p.servingG, label:"serving"} : (p.packSizeG > 0 && p.packSizeG <= 250 ? {g:p.packSizeG, label:"pack"} : null)) : null;
-function BarcodeScanSheet({onAdd,onAddKeepOpen,onClose,onFinish,onPickLabels,apiKey}){
+function BarcodeScanSheet({onAdd,onAddKeepOpen,onClose,onFinish,onPickLabels,apiKey,initialCode}){
   const [bcCooked,setBcCooked]=useState(null);
   const [looking,setLooking]=useState(false);
   const [lookupErr,setLookupErr]=useState(null);
@@ -6230,6 +6335,9 @@ function BarcodeScanSheet({onAdd,onAddKeepOpen,onClose,onFinish,onPickLabels,api
     }
     setLooking(false);
   };
+  // Opened from the meal camera with the digits already read off the photo: look them up straight away.
+  const [fromPhoto,setFromPhoto]=useState(!!initialCode);
+  useEffect(()=>{ if(initialCode) doLookup(String(initialCode)); },[]);
 
   const macrosFor = g => {
     const s = dryEquivalentG(parseFloat(g)||0, bcCooked)/100;
@@ -6258,13 +6366,14 @@ function BarcodeScanSheet({onAdd,onAddKeepOpen,onClose,onFinish,onPickLabels,api
       {addedCount>1&&<div style={{fontSize:T.label,color:C.muted,marginTop:2}}>{addedCount} items logged this session</div>}
     </div>}
 
-    {!found&&!notFoundCode&&<BarcodeCapture key={scanKey} onCode={doLookup} apiKey={apiKey}/>}
+    {fromPhoto&&looking&&<div style={{fontSize:T.body,color:C.text,marginBottom:12}}>📷 Barcode <span style={{fontFamily:"monospace"}}>{initialCode}</span> found in your photo — looking it up…</div>}
+    {!found&&!notFoundCode&&!(fromPhoto&&looking)&&<BarcodeCapture key={scanKey} onCode={c=>{setFromPhoto(false);doLookup(c);}} apiKey={apiKey}/>}
     {looking&&<div style={{fontSize:T.sm,color:C.muted,marginTop:-6,marginBottom:10}}>Looking up…</div>}
     {lookupErr&&<div style={{background:"#1e0a0a",border:"1px solid #5a1a1a",borderRadius:8,padding:"8px 12px",fontSize:12,color:"#ff8080",marginTop:10}}>{lookupErr.friendly}<details style={{marginTop:4}}><summary style={{cursor:"pointer",color:"#ff8080cc",fontSize:10}}>Details</summary><div style={{marginTop:3,fontFamily:"monospace",fontSize:10,opacity:0.85}}>{lookupErr.detail}</div></details></div>}
 
     {notFoundCode&&(<div style={{textAlign:"center",padding:"14px 4px"}}>
       <div style={{fontSize:T.body,color:C.text,marginBottom:6}}>No match for barcode <span style={{fontFamily:"monospace"}}>{notFoundCode}</span></div>
-      <div style={{fontSize:T.sm,color:C.muted,marginBottom:14}}>Not every product is in the Open Food Facts database yet — you can still add it by photo or manually.</div>
+      <div style={{fontSize:T.sm,color:C.muted,marginBottom:14}}>Not every product is in the Open Food Facts database yet — you can still add it by photo or manually.{fromPhoto?" If the number above is wrong, tap Try another code and type it; or close this to analyse your photo as a meal.":""}</div>
       <button onClick={()=>{setNotFoundCode(null);setScanKey(k=>k+1);}} style={{padding:"9px 18px",minHeight:44,borderRadius:8,background:"none",border:`1px solid ${C.border}`,color:C.text,fontSize:T.body}}>← Try another code</button>
     </div>)}
 
@@ -12068,11 +12177,11 @@ function App(){
   // those labels. Both only ever ADD a missing figure.
   const fiberFillRan=useRef(false);
   useEffect(()=>{
-    if(!ready||fiberFillRan.current||!products.length)return;
+    if(!ready||fiberFillRan.current||(!products.length&&!mealPreps.length))return;
     fiberFillRan.current=true;
-    const applyMeals=async prods=>{
+    const applyMeals=async (prods,preps)=>{
       try{
-        const changed=await backfillMealFiber(prods);
+        const changed=await backfillMealFiber(prods,60,preps);
         if(Object.keys(changed).length){
           setRecentLogs(p=>({...p,...changed}));
           if(changed[TODAY()]) setDayData_(changed[TODAY()]);
@@ -12095,9 +12204,23 @@ function App(){
           setProducts(prev=>prev.map(p=>(p.fib==null||p.fib==="")&&est.has(p.name)?{...p,fib:est.get(p.name),fibEst:true}:p));
         }
       }
-      await applyMeals(prods);
+      // Meal preps saved before fibre was tracked: estimate fibre per 100 g from the prep's name and
+      // macros, same as for labels, and keep it marked as an estimate (Edit Prep shows it).
+      let preps=mealPreps;
+      const noFib=mealPreps.filter(p=>prepFiber100(p)==null&&(p.per100Kcal>0||p.totalKcal>0));
+      if(noFib.length&&canAI){
+        const per100=p=>p.per100Kcal>0?{kcal:p.per100Kcal,p:p.per100Protein||0,c:p.per100Carbs||0,f:p.per100Fat||0}:(p.totalWeightG>0?{kcal:Math.round(p.totalKcal/p.totalWeightG*100),p:Math.round((p.totalProtein||0)/p.totalWeightG*1000)/10,c:Math.round((p.totalCarbs||0)/p.totalWeightG*1000)/10,f:Math.round((p.totalFat||0)/p.totalWeightG*1000)/10}:{kcal:p.totalKcal,p:p.totalProtein||0,c:p.totalCarbs||0,f:p.totalFat||0});
+        const est=new Map();
+        try{ const fib=await aEstimateFiber(noFib.map(p=>({name:p.name||"Meal prep",...per100(p)})),profile.apiKey); noFib.forEach((p,j)=>{const v=parseFloat(fib[j]);if(Number.isFinite(v)&&v>=0&&v<=40)est.set(String(p.id),Math.round(v*10)/10);}); }catch{}
+        if(est.size){
+          const fill=p=>{if(prepFiber100(p)!=null||!est.has(String(p.id)))return p;const f100=est.get(String(p.id));const tot=p.totalWeightG>0?Math.round(f100*p.totalWeightG/100*10)/10:0;return{...p,per100Fiber:f100,totalFiber:tot,perFiber:Math.round(tot/Math.max(1,p.portions||1)*10)/10,fiberEst:true};};
+          preps=mealPreps.map(fill);
+          setMealPreps(prev=>prev.map(fill));
+        }
+      }
+      await applyMeals(prods,preps);
     })();
-  },[ready,products.length]);
+  },[ready,products.length,mealPreps.length]);
   const onHistoryDayChanged=useCallback((date,log)=>{
     setRecentLogs(p=>({...p,[date]:log}));
     if(date===today) setDayData(log);

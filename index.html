@@ -857,14 +857,40 @@ const WEEKDAY_ORDER = [1,2,3,4,5,6,0];
 // just left you facing an empty Friday and a Thursday plan you could not reach — every
 // exercise had to be re-entered by hand. Splitting the two means re-assigning a day is a
 // one-tap change and the plan itself is untouched.
+// Listed in their stored `order` (set by renumberGymDays: week order), falling back to the id.
+const gymDayOrder = (templates, id) => { const o = templates?.[id]?.order; return Number.isFinite(o) ? o : 1000 + Number(String(id).slice(1)); };
 const gymDayIds = templates => Object.keys(templates||{})
   .filter(k => /^d\d+$/.test(k))
-  .sort((a,b) => Number(a.slice(1)) - Number(b.slice(1)));
+  .sort((a,b) => gymDayOrder(templates,a) - gymDayOrder(templates,b) || Number(a.slice(1)) - Number(b.slice(1)));
 const gymDayLabel = (templates, id) => (templates?.[id]?.name) || (id ? `Day ${String(id).slice(1)}` : "Day");
 const nextGymDayId = templates => {
   const used = gymDayIds(templates).map(id => Number(id.slice(1)));
   return `d${(used.length ? Math.max(...used) : 0) + 1}`;
 };
+// Day numbers follow the week. The id ("d4") is only a key - past sessions point at it, so it
+// never changes - but the NAME used to be taken from it, so deleting Day 3 left "Day 1, Day 2,
+// Day 4" forever, and moving days around the week never renumbered anything. Days are put in
+// order of the first weekday they run on (unscheduled ones last), and any name that is still the
+// automatic "Day N" (or "Day N - Push") is renumbered to match. Names the user typed are kept.
+function renumberGymDays(templates, assign) {
+  const ids = Object.keys(templates||{}).filter(k => /^d\d+$/.test(k));
+  if (!ids.length) return null;
+  const firstDay = id => {
+    const idx = Object.keys(assign||{}).filter(wd => assign[wd] === id).map(w => WEEKDAY_ORDER.indexOf(Number(w))).filter(i => i >= 0);
+    return idx.length ? Math.min(...idx) : 99;
+  };
+  const ordered = ids.slice().sort((a,b) => firstDay(a) - firstDay(b) || gymDayOrder(templates,a) - gymDayOrder(templates,b));
+  let changed = false;
+  const out = {...templates};
+  ordered.forEach((id, i) => {
+    const t = templates[id] || {};
+    const nm = String(t.name || "");
+    const auto = !nm.trim() || /^Day \d+\b/.test(nm);
+    const name = !auto ? nm : nm.trim() ? nm.replace(/^Day \d+/, `Day ${i+1}`) : `Day ${i+1}`;
+    if (name !== nm || t.order !== i) { out[id] = {...t, name, order: i}; changed = true; }
+  });
+  return changed ? out : null;
+}
 // One-time upgrade of the old weekday-keyed shape. Templates stored under a bare weekday number
 // become Day 1..N in weekday order (Monday first), and the assignment map preserves exactly
 // which weekday each plan was on, so nothing moves for the user on the upgrade itself.
@@ -941,9 +967,9 @@ function autoPlanDayTypes(n){
 }
 // One exercise per muscle group, preferring the user's own library (so custom exercises are
 // eligible) and falling back to the built-in defaults if the library is empty/unavailable.
-function pickExerciseForGroup(muscleGroup, library){
+function pickExerciseForGroup(muscleGroup, library, missing){
   const pool = (library&&library.length ? library : DEFAULT_EXERCISES).filter(e=>e.muscleGroup===muscleGroup);
-  return pool[0] || null;
+  return pool.find(e => !(missing||[]).length || exerciseAvailable(e.name, missing)) || pool[0] || null;
 }
 const autoPlanTemplateEx = ex => ({id:Date.now()+Math.random(), name:ex.name, type:"weighted"});
 function groupExercisesIntoCombos(exercises, preference){
@@ -960,13 +986,13 @@ function groupExercisesIntoCombos(exercises, preference){
 }
 // Returns {templates: {weekday: template}, dayTypeLabels: {weekday: "Push"}} for the selected
 // weekdays (already sorted Monday-first by the caller), assigning day-types in that order.
-function autoBuildGymPlan(selectedWeekdays, preference, gymExerciseLibrary){
+function autoBuildGymPlan(selectedWeekdays, preference, gymExerciseLibrary, missing){
   const dayTypes = autoPlanDayTypes(selectedWeekdays.length);
   const templates = {}, dayTypeLabels = {};
   selectedWeekdays.forEach((wd, i) => {
     const dt = dayTypes[i] || "full";
     const spec = AUTO_PLAN_DAYTYPES[dt];
-    const exercises = spec.groups.map(g => pickExerciseForGroup(g, gymExerciseLibrary)).filter(Boolean);
+    const exercises = spec.groups.map(g => pickExerciseForGroup(g, gymExerciseLibrary, missing)).filter(Boolean);
     templates[wd] = {warmup:null, cooldown:null, combos:groupExercisesIntoCombos(exercises, preference)};
     dayTypeLabels[wd] = spec.label;
   });
@@ -997,8 +1023,8 @@ function quickSessionSetSec(preference, gymSessions) {
 }
 // Exercises for one muscle group, the ones this user has actually done (most recent first)
 // before the rest of the library, so a built session looks like their own training.
-function exercisesForGroup(group, library, gymSessions) {
-  const pool = (library && library.length ? library : DEFAULT_EXERCISES).filter(e => e.muscleGroup === group);
+function exercisesForGroup(group, library, gymSessions, missing) {
+  const pool = (library && library.length ? library : DEFAULT_EXERCISES).filter(e => e.muscleGroup === group && (!(missing||[]).length || exerciseAvailable(e.name, missing)));
   const lastDone = {};
   (gymSessions||[]).forEach((s, i) => (s.combos||[]).forEach(c => (c.exercises||[]).forEach(e => {
     if ((e.sets||[]).length) { const k = normExName(e.name); if (lastDone[k] == null) lastDone[k] = i; }
@@ -1013,14 +1039,14 @@ const movementKey = name => {
   if (words.some(w => /^squats?$/.test(w))) return "squat";
   return words.join(" ") || normExName(name);
 };
-function buildQuickSession({minutes, preference="mix", groups=[], library, gymSessions, setsPerExercise=3, warmup=true, cooldown=true}) {
+function buildQuickSession({minutes, preference="mix", groups=[], library, gymSessions, setsPerExercise=3, warmup=true, cooldown=true, missing=[]}) {
   const total = Math.max(10, Number(minutes) || 45);
   const budgetSec = (total - (warmup ? QUICK_WARMUP_MIN : 0) - (cooldown ? QUICK_COOLDOWN_MIN : 0)) * 60;
   const setSec = quickSessionSetSec(preference, gymSessions);
   const perExerciseSec = setsPerExercise * setSec;
   const maxExercises = Math.max(1, Math.min(12, Math.floor(budgetSec / perExerciseSec)));
   const chosen = (groups.length ? groups : AUTO_PLAN_DAYTYPES.full.groups);
-  const lists = chosen.map(g => exercisesForGroup(g, library, gymSessions));
+  const lists = chosen.map(g => exercisesForGroup(g, library, gymSessions, missing));
   const picked = [], used = new Set(), moves = new Set();
   // Variety: two versions of one movement ("Romanian Deadlift (DBs)" and "(Barbell)", "Barbell
   // Squat" and "High-Bar Back Squat") are skipped while a different movement for the group is
@@ -1446,6 +1472,8 @@ function ExerciseSearchList({items, onPick, onGuide, empty="No matches."}){
         <button onClick={()=>onPick(it)} style={{flex:1,minWidth:0,textAlign:"left",background:"none",border:"none",cursor:"pointer",padding:0}}>
           <div style={{fontSize:T.sm,color:C.text,fontWeight:600,lineHeight:1.3,wordBreak:"break-word"}}>{it.name}</div>
           {sub&&<div style={{fontSize:T.label,color:C.muted,marginTop:1}}>{sub}</div>}
+          {it._done&&<div style={{fontSize:T.label,color:C.lime,marginTop:2,fontWeight:600}}>✓ done before · last {new Date(it._done.date+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"})}{it._done.sessions>1?` · ${it._done.sessions} sessions`:""}</div>}
+          {it._missing&&it._missing.length>0&&<div style={{fontSize:T.label,color:C.red,marginTop:2}}>needs {it._missing.map(equipLabel).join(", ")} — not at your gym</div>}
         </button>
         {onGuide&&guide&&<button onClick={()=>onGuide(it.name)} aria-label={`How to do ${it.name}`} style={{flexShrink:0,width:26,height:26,borderRadius:"50%",background:C.bg,border:`1px solid ${C.blue}55`,color:C.blue,fontSize:T.label,fontWeight:700,lineHeight:1,display:"flex",alignItems:"center",justifyContent:"center"}}>?</button>}
       </div>);
@@ -2178,6 +2206,185 @@ function findAlternatives(muscleGroup, exerciseLibrary, excludeName) {
   return (exerciseLibrary||[])
     .filter(e => e.muscleGroup === muscleGroup && normExName(e.name) !== nl)
     .sort((a,b) => (b.custom?1:0)-(a.custom?1:0));
+}
+// ── Gym equipment ────────────────────────────────────────────────────────────
+// What a gym can lack. `re` is matched against one alternative of a catalog equipment item
+// ("Dumbbells or barbell" -> "dumbbells", "barbell"); `nameRe` against the exercise name, for
+// the user's own exercises that have no catalog entry. `pic` is a free-exercise-db photo id
+// (same public-domain source as the exercise demos) showing the equipment in use.
+const GYM_EQUIPMENT = [
+  {id:"barbell",       label:"Barbell & plates",        pic:"Barbell_Deadlift",               re:/\bbarbell\b|bumper plates|safety squat bar/, nameRe:/\bbarbell\b/},
+  {id:"rack",          label:"Squat / power rack",      pic:"Barbell_Squat",                  re:/power rack|^rack$|squat rack/},
+  {id:"bench",         label:"Flat / adjustable bench", pic:"Incline_Dumbbell_Press",         re:/^(flat |adjustable |stable |high flat |incline )?bench$|bench with back support/},
+  {id:"decline",       label:"Decline bench",           pic:"Decline_Barbell_Bench_Press",    re:/decline bench/},
+  {id:"dumbbells",     label:"Dumbbells",               pic:"Hammer_Curls",                   re:/dumbbell/, nameRe:/dumbbell|\bdbs?\b/},
+  {id:"kettlebell",    label:"Kettlebells",             pic:"One-Arm_Kettlebell_Swings",      re:/kettlebell/, nameRe:/kettlebell|\bkb\b/},
+  {id:"ezbar",         label:"EZ curl bar",             pic:"EZ-Bar_Curl",                    re:/^ez[- ]?bar$/, nameRe:/\bez[- ]?bar\b/},
+  {id:"trapbar",       label:"Trap / hex bar",          pic:"Trap_Bar_Deadlift",              re:/trap bar/, nameRe:/trap bar|hex bar/},
+  {id:"smith",         label:"Smith machine",           pic:"Smith_Machine_Squat",            re:/smith/, nameRe:/smith/},
+  {id:"cable",         label:"Cable station",           pic:"Cable_Crossover",                re:/cable (row )?station|^cable$/, nameRe:/\bcable\b/},
+  {id:"latpulldown",   label:"Lat pulldown machine",    pic:"Wide-Grip_Lat_Pulldown",         re:/lat pulldown machine/, nameRe:/lat pulldown/},
+  {id:"pullupbar",     label:"Pull-up bar",             pic:"Pullups",                        re:/pull-up bar|chin-up bar|captain'?s chair/},
+  {id:"dipbars",       label:"Dip bars",                pic:"Parallel_Bar_Dip",               re:/parallel bars|dip station/},
+  {id:"assisted",      label:"Assisted pull-up / dip machine", pic:"Dip_Machine",             re:/assisted pull-up|dip machine/, nameRe:/assisted|dip machine/},
+  {id:"legpress",      label:"Leg press",               pic:"Leg_Press",                      re:/leg press/, nameRe:/leg press/},
+  {id:"hacksquat",     label:"Hack squat machine",      pic:"Hack_Squat",                     re:/hack squat|pendulum squat|v-squat|belt squat/, nameRe:/hack squat|pendulum|belt squat/},
+  {id:"legext",        label:"Leg extension machine",   pic:"Leg_Extensions",                 re:/leg extension machine/, nameRe:/leg extension/},
+  {id:"legcurl",       label:"Leg curl machine",        pic:"Lying_Leg_Curls",                re:/leg curl machine/, nameRe:/leg curl/},
+  {id:"chestpress",    label:"Chest press machine",     pic:"Leverage_Chest_Press",           re:/chest press machine/, nameRe:/chest press machine/},
+  {id:"pecdeck",       label:"Pec deck / fly machine",  pic:"Butterfly",                      re:/pec deck/, nameRe:/pec deck|fly machine/},
+  {id:"shoulderpress", label:"Shoulder press machine",  pic:"Leverage_Shoulder_Press",        re:/shoulder press machine|lateral raise machine/, nameRe:/(shoulder press|lateral raise) machine|machine (shoulder press|lateral raise)/},
+  {id:"rowmachine",    label:"Row machine / T-bar",     pic:"Leverage_Iso_Row",               re:/row machine|t-bar/, nameRe:/t-bar|row machine|machine row/},
+  {id:"preacher",      label:"Preacher curl bench",     pic:"Preacher_Curl",                  re:/preacher/, nameRe:/preacher/},
+  {id:"backext",       label:"Back extension bench",    pic:"Hyperextensions_Back_Extensions", re:/back extension|roman chair|glute-ham|reverse hyper/, nameRe:/back extension|hyperextension|glute[- ]ham/},
+  {id:"hipthrust",     label:"Hip thrust / glute machine", pic:"Barbell_Hip_Thrust",          re:/hip thrust machine|glute kickback machine/},
+  {id:"hipabad",       label:"Hip abductor / adductor", pic:"Thigh_Abductor",                 re:/hip (abduction|adduction) machine/, nameRe:/abduct|adduct/},
+  {id:"calfmachine",   label:"Calf raise machine",      pic:"Standing_Calf_Raises",           re:/calf raise machine|donkey calf/},
+  {id:"crunchmachine", label:"Ab crunch machine",       pic:"Ab_Crunch_Machine",              re:/abdominal crunch machine/},
+  {id:"landmine",      label:"Landmine",                pic:"Landmine_180s",                  re:/landmine/, nameRe:/landmine/},
+  {id:"bands",         label:"Resistance bands",        pic:"Band_Pull_Apart",                re:/\bbands?\b/, nameRe:/\bband(ed)?\b/},
+  {id:"suspension",    label:"Rings / suspension trainer", pic:"Suspended_Row",               re:/suspension trainer|rings/, nameRe:/\btrx\b|suspension|\brings?\b/},
+  {id:"medball",       label:"Medicine / slam ball",    pic:"Medicine_Ball_Chest_Pass",       re:/medicine ball|slam ball/},
+  {id:"stabilityball", label:"Stability ball",          pic:"Ball_Leg_Curl",                  re:/stability ball/},
+  {id:"box",           label:"Plyo box",                pic:"Front_Box_Jump",                 re:/plyometric box/},
+  {id:"abwheel",       label:"Ab wheel",                pic:"Ab_Roller",                      re:/ab wheel/, nameRe:/ab wheel/},
+  {id:"sled",          label:"Sled",                    pic:"Sled_Push",                      re:/sled/, nameRe:/\bsled\b/},
+  {id:"battleropes",   label:"Battle ropes",            pic:"Battling_Ropes",                 re:/battle ropes/},
+  {id:"treadmill",     label:"Treadmill",               pic:"Jogging_Treadmill",              re:/treadmill/, nameRe:/treadmill/},
+  {id:"bike",          label:"Exercise bike",           pic:"Bicycling_Stationary",           re:/\bbike\b/},
+  {id:"rower",         label:"Rowing machine",          pic:"Rowing_Stationary",              re:/rowing ergometer/, nameRe:/rowing machine|\brower\b/},
+  {id:"elliptical",    label:"Elliptical",              pic:"Elliptical_Trainer",             re:/elliptical|arc trainer/},
+  {id:"stairs",        label:"Stair climber",           pic:"Stairmaster",                    re:/stair climber|stepmill/},
+];
+const equipLabel = id => GYM_EQUIPMENT.find(q => q.id === id)?.label || id;
+const equipAltCat = alt => { const a = String(alt||"").trim().toLowerCase(); const hit = GYM_EQUIPMENT.find(q => q.re.test(a)); return hit ? hit.id : null; };
+// Which of the missing equipment this exercise can't be done without ([] = doable). A catalog
+// item is needed unless marked optional; "A or B" is fine if either is there; anything this
+// list doesn't know (floor, wall, mat, a D-handle) is assumed to be at every gym. A bench press
+// bench has its own uprights, so a missing rack doesn't rule out a bench exercise.
+function exerciseMissingEquipment(name, missing) {
+  const miss = new Set(missing || []);
+  if (!miss.size) return [];
+  const g = guideFor(name);
+  if (!g) { const n = normExName(name); return GYM_EQUIPMENT.filter(q => miss.has(q.id) && q.nameRe && q.nameRe.test(n)).map(q => q.id); }
+  const items = (g.equipment || []).filter(it => !/optional/i.test(it));
+  const usesBench = items.some(it => /bench/i.test(it));
+  const out = [];
+  for (const item of items) {
+    const cats = item.split(/,\s*|\s+or\s+/).map(x => x.trim()).filter(Boolean).map(equipAltCat);
+    if (!cats.length || cats.some(c => !c || !miss.has(c))) continue;
+    if (usesBench && cats.every(c => c === "rack")) continue;
+    out.push(...cats);
+  }
+  return [...new Set(out)];
+}
+const exerciseAvailable = (name, missing) => !exerciseMissingEquipment(name, missing).length;
+// The muscle group an exercise trains: the user's library row first, else the catalog.
+const exerciseGroupOf = (name, library) => {
+  const nl = normExName(name);
+  return (library||[]).find(e => normExName(e.name) === nl)?.muscleGroup || guideFor(name)?.muscleGroup || null;
+};
+// Every exercise ever logged: name -> {name, date (latest), sessions}. Sessions are newest-first.
+function exerciseHistoryIndex(gymSessions) {
+  const idx = new Map();
+  for (const s of (gymSessions||[])) {
+    const seen = new Set();
+    for (const c of (s.combos||[])) for (const ex of (c.exercises||[])) {
+      if (!(ex.sets||[]).some(x => (Number(x.reps)||0) > 0)) continue;
+      const k = normExName(ex.name);
+      if (seen.has(k)) continue; seen.add(k);
+      const h = idx.get(k);
+      if (h) h.sessions++; else idx.set(k, {name: ex.name, date: s.date, sessions: 1});
+    }
+  }
+  return idx;
+}
+// What to offer when swapping an exercise. With no search: the same muscle group only, the ones
+// you have done before first (most recent first), anything your gym can't do left out. With a
+// search: the whole library, same-group matches above the rest. Each row carries `_done` (your
+// history with it) and `_missing` (equipment your gym lacks) for the list to show.
+function swapCandidates({name, library, gymSessions, missing, query}) {
+  const nl = normExName(name);
+  const group = exerciseGroupOf(name, library);
+  const hist = exerciseHistoryIndex(gymSessions);
+  const q = String(query||"").trim();
+  const groupOf = e => e.muscleGroup || guideFor(e.name)?.muscleGroup || null;
+  let rows = (library||[]).filter(e => normExName(e.name) !== nl).map(e => {
+    let score = 0;
+    if (q) { const g = guideFor(e.name); score = searchScore(q, e.name, e.muscleGroup||"", g?.pattern||"", ...(g?.aliases||[]), ...(g?.equipment||[])); }
+    return {e, score, same: !!group && groupOf(e) === group, h: hist.get(normExName(e.name)) || null, miss: exerciseMissingEquipment(e.name, missing)};
+  });
+  rows = q ? rows.filter(x => x.score >= 0) : rows.filter(x => (group ? x.same : true) && !x.miss.length);
+  rows.sort((a,b) => (b.same - a.same) || ((a.miss.length ? 1 : 0) - (b.miss.length ? 1 : 0)) || ((b.h ? 1 : 0) - (a.h ? 1 : 0))
+    || (a.h && b.h ? String(b.h.date).localeCompare(String(a.h.date)) : 0) || (b.score - a.score) || ((b.e.custom ? 1 : 0) - (a.e.custom ? 1 : 0)));
+  return rows.slice(0, q ? 25 : 40).map(x => ({...x.e, _done: x.h, _missing: x.miss, _same: x.same}));
+}
+// ── Weight advice ────────────────────────────────────────────────────────────
+// A first weight for an exercise you've never logged, from what you lift on others for the same
+// muscle group - and a nudge up for one you haven't done in 3+ weeks when your other lifts for
+// that group have grown since. Strength is compared as an estimated 1-rep max per session
+// (Epley, reps capped at 15), scaled between exercises by a rough load factor: a dumbbell
+// (per hand) carries about 40% of a barbell, a cable ~60%, a leg press ~2.2x, and an isolation
+// movement (fly, raise, curl, extension) about half a compound one. It's a starting point, so
+// it errs light and says where it came from.
+const sessionE1 = (sess, nl) => {
+  let best = 0;
+  for (const c of (sess.combos||[])) for (const ex of (c.exercises||[])) {
+    if (normExName(ex.name) !== nl) continue;
+    for (const st of (ex.sets||[])) { const w = parseFloat(setWeightOf(st, ex)) || 0, r = Number(st.reps) || 0; if (w > 0 && r > 0) best = Math.max(best, w * (1 + Math.min(r, 15) / 30)); }
+  }
+  return best;
+};
+function exerciseLoadFactor(name) {
+  const n = normExName(name), g = guideFor(name);
+  const eq = (g?.equipment||[]).join(" ").toLowerCase();
+  let f = 1;
+  if (/leg press|hack squat|pendulum/.test(n)) f = 2.2;
+  else if (/dumbbell|\bdbs?\b|kettlebell/.test(n) || (!/barbell|machine|cable|smith/.test(n) && /dumbbell|kettlebell/.test(eq) && !/barbell|machine|cable/.test(eq))) f = 0.4;
+  else if (/cable/.test(n) || (/cable/.test(eq) && !/machine|barbell/.test(n))) f = 0.6;
+  const iso = /\b(fly|flye|flyes|raises?|curls?|extensions?|kickbacks?|pushdowns?|crossover|pullover|pec deck)\b/.test(n) && !/press|row|squat|deadlift|pull-?up|chin/.test(n);
+  return iso ? f * 0.5 : f;
+}
+const roundGymWeight = w => w < 10 ? Math.round(w * 2) / 2 : w < 20 ? Math.round(w) : Math.round(w / 2.5) * 2.5;
+const isLoadedExercise = name => { const g = guideFor(name); return !(g && g.tracking && g.tracking !== "weight_reps"); };
+function adviseWeight(name, gymSessions, library, now = Date.now()) {
+  if (!isLoadedExercise(name)) return null;
+  const nl = normExName(name);
+  const group = exerciseGroupOf(name, library);
+  if (!group) return null;
+  const hist = exerciseHistoryIndex(gymSessions);
+  const sessions = gymSessions || [];
+  const others = [...hist.values()].filter(h => normExName(h.name) !== nl && exerciseGroupOf(h.name, library) === group);
+  const latestE1 = h => { const s = sessions.find(x => sessionE1(x, normExName(h.name)) > 0); return s ? sessionE1(s, normExName(h.name)) : 0; };
+  const median = a => { const v = a.slice().sort((x,y) => x-y); return v.length ? v[Math.floor((v.length-1)/2)] : 0; };
+  const last = getLastPerformance(name, sessions);
+  if (!last) {
+    const srcs = others.map(h => ({h, e1: latestE1(h)})).filter(x => x.e1 > 0).slice(0, 3);
+    if (!srcs.length) return null;
+    const fT = exerciseLoadFactor(name);
+    const est = median(srcs.map(x => x.e1 * fT / exerciseLoadFactor(x.h.name)));
+    const weight = roundGymWeight(est * 0.75 * 0.9); // ~10-rep weight, then 10% lighter for a first go
+    if (!(weight > 0)) return null;
+    const src = srcs[0].h, sl = getLastPerformance(src.name, sessions);
+    return {kind: "new", weight, text: `First time — try about ${weight} kg for 8–12 reps. Worked out from your ${src.name}${sl ? ` (${fmtLastPerformance(sl)})` : ""}; go lighter if the first set feels hard.`};
+  }
+  const days = Math.floor((now - new Date(last.date + "T12:00:00").getTime()) / 86400000);
+  const base = parseFloat(last.startWeight) || last.topWeight || 0;
+  if (days < 21 || !(base > 0)) return null;
+  const ratios = [];
+  for (const h of others) {
+    if (!(String(h.date) > String(last.date))) continue;
+    const k = normExName(h.name);
+    const before = sessions.find(x => String(x.date) <= String(last.date) && sessionE1(x, k) > 0);
+    const b = before ? sessionE1(before, k) : 0, a = latestE1(h);
+    if (b > 0 && a > 0) ratios.push(a / b);
+  }
+  const ratio = median(ratios);
+  if (!(ratio >= 1.03)) return null;
+  const weight = roundGymWeight(base * Math.min(ratio, 1.2));
+  if (!(weight > base)) return null;
+  const weeks = Math.round(days / 7);
+  return {kind: "gap", weight, text: `Last done ${weeks} week${weeks !== 1 ? "s" : ""} ago (${fmtLastPerformance(last)}). Your other ${group} lifts are up about ${Math.round((ratio - 1) * 100)}% since then — try ${weight} kg.`};
 }
 const DEFAULT_PROFILE = {
   name:"", birthday:"", heightCm:null, sex:"male",
@@ -4820,6 +5027,8 @@ const PREP_WORDS = new Set([
 // just because "tomato" overlaps — the form mismatch is the stronger signal here.
 const FORM_WORDS = new Set([
   "sauce","juice","paste","puree","soup","syrup","jam","dressing","pudding","dessert","concentrate","broth","stock",
+  // "cooked rice" is not "Rice Paper", "Rice Flour" or "Rice Noodles" - the last word says what it is.
+  "paper","flour","noodle","noodles","cracker","crackers","wafer","wafers","cake","cakes","vinegar","oil",
 ]);
 // Strip parens, punctuation, accents — produce comparable tokens
 const normName = s => (s||"").toLowerCase()
@@ -5007,12 +5216,17 @@ function suggestFoodMatches(ingName, products, n = 3) {
     const hit = ing.core.filter(w => pI.core.some(pw => foodTokEq(w, pw)) || pI.gloss.some(pw => foodTokEq(w, pw)));
     const need = ing.core.length === 1 ? 1 : Math.max(2, Math.ceil(ing.core.length * 0.6));
     if (hit.length < need) continue;
-    if (ing.core.length === 1 && pI.core.length > 2) continue;
+    // One-word foods ("Cooked Rice" -> rice) may still be named in full on the label ("Long Grain
+    // Rice", "Basmati Rice Premium") - fine when the word is the label's head noun (its last
+    // identity word); otherwise a long name is a different product.
+    const head = pI.core[pI.core.length - 1];
+    const isHead = !!head && ing.core.length === 1 && foodTokEq(ing.core[0], head);
+    if (ing.core.length === 1 && pI.core.length > 2 && !isHead) continue;
     const ingRaw = ing.prep.includes("raw"), pCooked = pI.prep.some(w => FOOD_COOKED.has(w));
     if ((ingRaw && pCooked) || (pI.prep.includes("raw") && ing.prep.some(w => FOOD_COOKED.has(w)))) continue;
     if (ing.form !== pI.form) continue;
     const extra = pI.core.filter(pw => !hit.some(w => foodTokEq(w, pw))).length;
-    let score = hit.reduce((s, w) => s + w.key.length * 4, 0) - 5 * extra;
+    let score = hit.reduce((s, w) => s + w.key.length * 4, 0) - 5 * extra + (isHead ? 10 : 0);
     if (ing.brand.some(b => pI.t.all.some(pw => foodTokEq(b, pw)))) score += 6;
     out.push({ p, score });
   }
@@ -7158,7 +7372,7 @@ function LevelUpToast({info, xp, onClose}){
 // Edits ONE numbered training day (not a weekday): a nameable plan with an optional warmup
 // default + an ordered list of combos (supersets — exercises done back-to-back). Plans are a
 // starting point only — fully editable live during a session too, so nothing here is locked in.
-function GymTemplateEditor({dayId, template, assignedWeekdays=[], setTemplate, gymExerciseLibrary, setGymExerciseLibrary, onClose}){
+function GymTemplateEditor({dayId, template, assignedWeekdays=[], setTemplate, gymExerciseLibrary, setGymExerciseLibrary, gymSessions=[], gymSettings=null, onClose}){
   const t = template || {warmup:null, cooldown:null, combos:[]};
   const [dayName, setDayName] = useState(t.name || `Day ${String(dayId||"d1").slice(1)}`);
   const [warmupOn, setWarmupOn] = useState(!!t.warmup);
@@ -7177,6 +7391,7 @@ function GymTemplateEditor({dayId, template, assignedWeekdays=[], setTemplate, g
   const [editingNoteFor, setEditingNoteFor] = useState(null); // exercise id currently editing its note
   const [noteDraft, setNoteDraft] = useState("");
   const [swapOpenFor, setSwapOpenFor] = useState(null); // exercise id currently showing swap alternatives
+  const [swapSearchT, setSwapSearchT] = useState(""); // search text inside the swap panel
   const [moveOpenFor, setMoveOpenFor] = useState(null); // exercise id currently showing the "move to combo" picker
   const [guideForName, setGuideFor] = useState(null); // exercise name whose technique guide is open
   const warmupMachine = CARDIO_MACHINES.find(m=>m.id===warmupType)||CARDIO_MACHINES[0];
@@ -7231,6 +7446,7 @@ function GymTemplateEditor({dayId, template, assignedWeekdays=[], setTemplate, g
     });
     setEditingNoteFor(null);
   };
+  const moveCombo = (idx, dir) => setCombos(p => { const j = idx + dir; if (j < 0 || j >= p.length) return p; const a = [...p]; [a[idx], a[j]] = [a[j], a[idx]]; return a; });
   const swapExercise = (comboId, exId, alt) => {
     setCombos(p => p.map(c => c.id===comboId ? {...c, exercises:c.exercises.map(e=>e.id===exId?{...e,name:alt.name}:e)} : c));
     setSwapOpenFor(null);
@@ -7308,7 +7524,13 @@ function GymTemplateEditor({dayId, template, assignedWeekdays=[], setTemplate, g
       <div key={combo.id} style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:"11px 14px",marginBottom:9}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
           <span style={{fontSize:12,fontWeight:700,color:C.orange}}>Combo {ci+1}{combo.exercises.length>1?` (${combo.exercises.length} exercises)`:""}</span>
-          <button onClick={()=>removeCombo(combo.id)} style={{background:"none",border:"none",color:C.faint,fontSize:T.body,cursor:"pointer"}}>✕ remove</button>
+          <div style={{display:"flex",gap:6,alignItems:"center"}}>
+            {combos.length>1&&<>
+              <button onClick={()=>moveCombo(ci,-1)} disabled={ci===0} aria-label={`Move combo ${ci+1} up`} style={{background:"none",border:`1px solid ${C.border}`,borderRadius:6,color:ci===0?C.faint:C.muted,fontSize:12,padding:"2px 7px",cursor:ci===0?"default":"pointer"}}>▲</button>
+              <button onClick={()=>moveCombo(ci,1)} disabled={ci===combos.length-1} aria-label={`Move combo ${ci+1} down`} style={{background:"none",border:`1px solid ${C.border}`,borderRadius:6,color:ci===combos.length-1?C.faint:C.muted,fontSize:12,padding:"2px 7px",cursor:ci===combos.length-1?"default":"pointer"}}>▼</button>
+            </>}
+            <button onClick={()=>removeCombo(combo.id)} style={{background:"none",border:"none",color:C.faint,fontSize:T.body,cursor:"pointer"}}>✕ remove</button>
+          </div>
         </div>
         {combo.exercises.map((ex,ei)=>{
           const lib = libFor(ex.name);
@@ -7332,16 +7554,21 @@ function GymTemplateEditor({dayId, template, assignedWeekdays=[], setTemplate, g
               <div style={{display:"flex",alignItems:"center",gap:8,marginTop:5,flexWrap:"wrap"}}>
                 {lib?.note&&<span style={{fontSize:10,color:C.yellow,fontStyle:"italic"}}>📌 {lib.note}</span>}
                 <button onClick={()=>{setEditingNoteFor(ex.id);setNoteDraft(lib?.note||"");}} style={{fontSize:9.5,color:C.muted,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>{lib?.note?"edit note":"+ add note"}</button>
-                {lib&&<button onClick={()=>setSwapOpenFor(swapOpenFor===ex.id?null:ex.id)} style={{fontSize:9.5,color:C.blue,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>⇄ swap</button>}
+                <button onClick={()=>setSwapOpenFor(swapOpenFor===ex.id?null:ex.id)} style={{fontSize:9.5,color:C.blue,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>⇄ swap</button>
                 {combos.length>1&&<button onClick={()=>setMoveOpenFor(moveOpenFor===ex.id?null:ex.id)} style={{fontSize:9.5,color:C.orange,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>⇥ move to combo</button>}
               </div>
             )}
-            {swapOpenFor===ex.id&&lib&&(()=>{
-              const alts = findAlternatives(lib.muscleGroup, gymExerciseLibrary, ex.name);
+            {swapOpenFor===ex.id&&(()=>{
+              const grp = exerciseGroupOf(ex.name, gymExerciseLibrary);
+              const alts = swapCandidates({name:ex.name, library:gymExerciseLibrary, gymSessions, missing:gymSettings?.missingEquipment, query:swapSearchT});
               return(<div style={{marginTop:6,background:C.card,border:`1px solid ${C.blue}40`,borderRadius:7,padding:"7px 9px"}}>
-                <div style={{fontSize:9.5,color:C.muted,marginBottom:5}}>Same muscle group ({lib.muscleGroup}):</div>
-                <ExerciseTileGrid items={alts} onPick={a=>swapExercise(combo.id,ex.id,a)} onGuide={setGuideFor}
-                  empty="No alternatives found for this muscle group yet."/>
+                <div style={{fontSize:9.5,color:C.muted,marginBottom:5}}>{swapSearchT.trim()?"Search results — same muscle group first:":grp?`Same muscle group (${grp}) — ones you've done before first:`:"Search for a replacement:"}</div>
+                <input value={swapSearchT} onChange={e=>setSwapSearchT(e.target.value)} placeholder="Search any exercise…" aria-label="Search for a replacement exercise"
+                  style={{width:"100%",boxSizing:"border-box",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,padding:"6px 9px",color:C.text,fontSize:12,outline:"none",marginBottom:7}}/>
+                <div style={{maxHeight:320,overflowY:"auto"}}>
+                  <ExerciseSearchList items={alts} onPick={a=>{swapExercise(combo.id,ex.id,a);setSwapSearchT("");}} onGuide={setGuideFor}
+                    empty="No alternatives found for this muscle group yet."/>
+                </div>
               </div>);
             })()}
             {moveOpenFor===ex.id&&(<div style={{marginTop:6,background:C.card,border:`1px solid ${C.orange}40`,borderRadius:7,padding:"7px 9px"}}>
@@ -7612,6 +7839,16 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
   // is about REORDERING EXERCISES, not about which combo is active — swapping array positions
   // here meant every jump relabelled every combo after it ("Combo 7" could become "Combo 1"),
   // which is exactly what made combos feel "mixed up" and jumps land somewhere unexpected.
+  // Move a whole combo up or down the plan. The "NOW" marker follows the combo it was on, so
+  // reordering never changes which combo you're doing.
+  const moveCombo = (idx, dir) => updateAction(s => {
+    const j = idx + dir;
+    if (j < 0 || j >= s.combos.length) return s;
+    const combos = [...s.combos];
+    [combos[idx], combos[j]] = [combos[j], combos[idx]];
+    const cur = s.currentComboIdx === idx ? j : s.currentComboIdx === j ? idx : s.currentComboIdx;
+    return {...s, combos, currentComboIdx: cur};
+  });
   const jumpToCombo = idx => {
     updateAction(s=>({...s, ...commitComboTime(s), currentComboIdx:idx, currentExInRound:0, resting:false}));
     setShowJumpCombo(false);
@@ -8068,6 +8305,10 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
             {comboSecs>0&&<span style={{color:C.muted,fontWeight:400}}> · {fmtTime(comboSecs)}</span>}
           </span>
           <div style={{display:"flex",gap:6,alignItems:"center"}}>
+            {session.combos.length>1&&<>
+              <button onClick={()=>moveCombo(ci,-1)} disabled={ci===0} aria-label={`Move combo ${ci+1} up`} style={{fontSize:12,color:ci===0?C.faint:C.muted,background:"none",border:`1px solid ${C.border}`,borderRadius:6,padding:"2px 7px"}}>▲</button>
+              <button onClick={()=>moveCombo(ci,1)} disabled={ci===session.combos.length-1} aria-label={`Move combo ${ci+1} down`} style={{fontSize:12,color:ci===session.combos.length-1?C.faint:C.muted,background:"none",border:`1px solid ${C.border}`,borderRadius:6,padding:"2px 7px"}}>▼</button>
+            </>}
             {!isCurCombo&&<button onClick={()=>jumpToCombo(ci)} style={{fontSize:11,color:C.blue,background:"none",border:`1px solid ${C.blue}40`,borderRadius:6,padding:"3px 9px"}}>jump here</button>}
             {session.combos.length>1&&(confirmDeleteCombo===c.id?(<>
               <button onClick={()=>removeCombo(ci)} style={{fontSize:11,color:"#000",background:C.red,border:"none",borderRadius:6,padding:"3px 9px",fontWeight:700}}>Remove?</button>
@@ -8109,6 +8350,9 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
         const prSets = (ex.sets||[]).map(st => setBeatsRecords(st, ex, records));
         const suggestion = loggable ? suggestProgression(ex.name, gymSessions, gymSettings?.trainingMethod) : null;
         const lib = libFor(ex.name);
+        const exGroup = exerciseGroupOf(ex.name, gymExerciseLibrary);
+        const lacks = !isDone && !ex.retired ? exerciseMissingEquipment(ex.name, gymSettings?.missingEquipment) : [];
+        const advice = loggable && !(ex.sets||[]).length ? adviseWeight(ex.name, gymSessions, gymExerciseLibrary) : null;
         // Swappable at any point: once sets are logged, the swap keeps those sets on the old exercise
         // (they were really done) and puts the new one in its place for the rest of the combo.
         const canSwap = !ex.retired;
@@ -8146,13 +8390,17 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
               {records&&!isSwapped&&<div style={{fontSize:11,color:C.yellow,marginBottom:1}}>🏆 {records.heaviest?`Best ${fmtBestSet(records.heaviest)}`:`Best ${records.mostReps.reps} reps`}{records.e1rm?` · est. 1RM ${fmtKg(records.e1rm.value)}`:""}{prSets.some(p=>p.length)?<b style={{color:C.lime}}> · new record today!</b>:null}</div>}
               {last&&!isDone&&<div style={{fontSize:11,color:C.muted}}>last: {fmtLastPerformance(last,ex.unit)} ({new Date(last.date+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"})})</div>}
               {lib?.note&&!isDone&&<div style={{fontSize:11,color:C.yellow,fontStyle:"italic",marginTop:3}}>📌 {lib.note}</div>}
+              {lacks.length>0&&<div style={{fontSize:11,color:C.red,marginTop:3}}>⚠ Needs {lacks.map(equipLabel).join(", ")} — not at your gym. Swap it below.</div>}
+              {advice&&<div style={{fontSize:11,color:C.blue,marginTop:4,lineHeight:1.4}}>💡 {advice.text}{" "}
+                {String(parseFloat(ex.weight)||"")!==String(advice.weight)&&<button onClick={()=>update(s=>{const cc={...s.combos[ci]};cc.exercises=cc.exercises.map(x=>x.id===ex.id?{...x,weight:String(advice.weight)}:x);const combos=[...s.combos];combos[ci]=cc;return{...s,combos};})}
+                  aria-label={`Use ${advice.weight} kg for ${ex.name}`} style={{fontSize:11,color:"#000",background:C.blue,border:"none",borderRadius:6,padding:"2px 8px",fontWeight:700,marginLeft:2}}>Use {advice.weight} kg</button>}
+              </div>}
             </div>
           </div>
           <div style={{display:"flex",gap:12,marginTop:6,marginBottom:4,flexWrap:"wrap",alignItems:"center"}}>
             {/* Technique guide, reachable mid-set from the row itself — the moment you actually
                 need it is the moment you are standing at the rack, not while planning. */}
             {guideFor(ex.name)&&<button onClick={()=>setGuideFor(ex.name)} style={{fontSize:11,color:C.blue,background:"none",border:"none",textDecoration:"underline"}}>📘 how to</button>}
-            {canSwap&&<button onClick={()=>{setSwapOpenFor(swapOpenFor===ex.id?null:ex.id);setSwapSearch("");}} style={{fontSize:11,color:C.blue,background:"none",border:"none",textDecoration:"underline"}}>⇄ swap exercise</button>}
             {/* Arrow controls kept alongside the drag handle: dragging is unreachable by
                 keyboard and by screen-reader users, so it can't be the only way to reorder. */}
             {!isDone&&<button onClick={()=>moveExercise(ci,ei,-1)} disabled={ei===0} aria-label={`Move ${ex.name} up`} style={{fontSize:11,color:ei===0?C.faint:C.muted,background:"none",border:"none"}}>▲ up</button>}
@@ -8190,56 +8438,6 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
               </button>
             </div>
           </div>)}
-          {swapOpenFor===ex.id&&(()=>{
-            // Free-text search across the WHOLE library once typed — the same-muscle-group list
-            // alone had no way to find "that other machine" if it happened to sit in a different
-            // muscleGroup bucket, and there was no way to type at all. Empty search keeps the
-            // curated same-muscle-group suggestions as the default, quieter view.
-            const alts = swapSearch.trim()
-              ? (gymExerciseLibrary||[])
-                  .filter(e=>normExName(e.name)!==normExName(ex.name))
-                  .map(e=>{ const g=guideFor(e.name); return {e, score:searchScore(swapSearch, e.name, e.muscleGroup||"", g?.pattern||"", ...(g?.aliases||[]), ...(g?.equipment||[]))}; })
-                  .filter(x=>x.score>=0).sort((a,b)=>b.score-a.score).slice(0,20).map(x=>x.e)
-              : (lib ? findAlternatives(lib.muscleGroup, gymExerciseLibrary, ex.name) : (gymExerciseLibrary||[]).filter(e=>normExName(e.name)!==normExName(ex.name)).slice(0,20));
-            const curPattern = guideFor(ex.name)?.pattern;
-            return(<div style={{marginBottom:8,background:C.card,border:`1px solid ${C.blue}40`,borderRadius:7,padding:"7px 9px"}}>
-              <div style={{fontSize:9.5,color:C.muted,marginBottom:6}}>
-                {swapSearch.trim() ? "Search results:" : lib ? <>Same muscle group ({lib.muscleGroup}{curPattern?` · ${curPattern}`:""}) — equipment occupied?</> : "Pick a replacement, or search:"}{(ex.sets||[]).length>0&&!swapSearch.trim()?<div style={{marginTop:3}}>Your {(ex.sets||[]).length} logged set{(ex.sets||[]).length!==1?"s":""} stay on {ex.name}; the new exercise takes its place from here.</div>:null}
-              </div>
-              <input value={swapSearch} onChange={e=>setSwapSearch(e.target.value)} placeholder="Search any exercise…"
-                style={{width:"100%",boxSizing:"border-box",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,padding:"6px 9px",color:C.text,fontSize:12,outline:"none",marginBottom:7}}/>
-              {/* Full-name rows rather than a tile grid: names get clipped in a compact tile, and
-                  the pattern subtitle (e.g. "Cable Pushdown" vs "Barbell Extension") is the
-                  closest the data has to "which part of Triceps this actually emphasizes". */}
-              <ExerciseSearchList items={alts} onGuide={setGuideFor} empty="No matches."
-                onPick={a=>{
-                  const altLast=getLastPerformance(a.name,gymSessions);
-                  // Writes to `ci`, the row's own combo — rows are no longer guaranteed to be in
-                  // the currently-active combo now that the whole plan is on screen.
-                  updateAction(s=>{
-                    const cc={...s.combos[ci]};
-                    const idx=cc.exercises.findIndex(x=>x.id===ex.id); if(idx<0) return s;
-                    const old=cc.exercises[idx];
-                    const combos=[...s.combos];
-                    if(!(old.sets||[]).length){
-                      // Nothing logged yet: a straight rename in place.
-                      cc.exercises=cc.exercises.map(x=>x.id===ex.id?{...x,name:a.name,weight:altLast?altLast.startWeight:""}:x);
-                      combos[ci]=cc; return {...s,combos};
-                    }
-                    // Mid-combo: the old exercise keeps the sets already done (marked as swapped
-                    // out, so it no longer holds up a round) and the replacement takes over its slot.
-                    const fresh={id:Date.now()+Math.random(),name:a.name,type:old.type||"weighted",weight:altLast?altLast.startWeight:"",unit:old.unit||"kg",sets:[]};
-                    cc.exercises=[...cc.exercises.slice(0,idx),{...old,retired:true,swappedTo:a.name},fresh,...cc.exercises.slice(idx+1)];
-                    combos[ci]=cc;
-                    // If the old one was already done this round, the new one counts as done too.
-                    const h={...(s.roundHandled||{})}; if(h[old.id]) h[fresh.id]=h[old.id];
-                    const cursor=s.currentComboIdx===ci&&s.currentExInRound>=idx?s.currentExInRound+1:s.currentExInRound;
-                    return {...s,combos,roundHandled:h,currentExInRound:cursor};
-                  });
-                  setSwapOpenFor(null); setSwapSearch("");
-                }}/>
-            </div>);
-          })()}
           {/* Logged sets. Each chip is tappable to correct it — a mistyped rep count used to be
               permanent, with cancelling the whole session as the only way out. Weight is shown
               per set because it legitimately varies between sets. */}
@@ -8332,6 +8530,60 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
             <button onClick={()=>advanceExercise(ci, ex.id, null)} aria-label={`Skip ${ex.name} this round`} style={{marginTop:7,background:"none",border:"none",color:C.muted,fontSize:11,textDecoration:"underline"}}>Skip this exercise</button>
             {suggestion&&<div style={{fontSize:11,color:C.lime,marginTop:6,lineHeight:1.4}}>📈 {suggestion}</div>}
           </>)}
+          {/* Swap sits under the exercise as a real button (it used to be a small link up in the
+              action row and easy to miss). It opens same-muscle-group options, the ones you've
+              done before listed first. */}
+          {canSwap&&<button onClick={()=>{setSwapOpenFor(swapOpenFor===ex.id?null:ex.id);setSwapSearch("");}} aria-expanded={swapOpenFor===ex.id}
+            style={{width:"100%",marginTop:8,minHeight:38,borderRadius:8,background:swapOpenFor===ex.id?`${C.blue}18`:"none",border:`1px solid ${C.blue}55`,color:C.blue,fontSize:12,fontWeight:600}}>
+            ⇄ swap exercise{exGroup?` — other ${exGroup} options`:""}
+          </button>}
+          {swapOpenFor===ex.id&&(()=>{
+            // Free-text search across the WHOLE library once typed — the same-muscle-group list
+            // alone had no way to find "that other machine" if it happened to sit in a different
+            // muscleGroup bucket, and there was no way to type at all. Empty search keeps the
+            // curated same-muscle-group suggestions as the default, quieter view.
+            const alts = swapCandidates({name:ex.name, library:gymExerciseLibrary, gymSessions, missing:gymSettings?.missingEquipment, query:swapSearch});
+            const curPattern = guideFor(ex.name)?.pattern;
+            return(<div style={{marginTop:6,marginBottom:4,background:C.card,border:`1px solid ${C.blue}40`,borderRadius:7,padding:"7px 9px"}}>
+              <div style={{fontSize:9.5,color:C.muted,marginBottom:6}}>
+                {swapSearch.trim() ? "Search results — same muscle group first:" : exGroup ? <>Same muscle group ({exGroup}{curPattern?` · ${curPattern}`:""}) — ones you've done before first:</> : "Pick a replacement, or search:"}{(ex.sets||[]).length>0&&!swapSearch.trim()?<div style={{marginTop:3}}>Your {(ex.sets||[]).length} logged set{(ex.sets||[]).length!==1?"s":""} stay on {ex.name}; the new exercise takes its place from here.</div>:null}
+              </div>
+              <input value={swapSearch} onChange={e=>setSwapSearch(e.target.value)} placeholder="Search any exercise…"
+                style={{width:"100%",boxSizing:"border-box",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,padding:"6px 9px",color:C.text,fontSize:12,outline:"none",marginBottom:7}}/>
+              {/* Full-name rows rather than a tile grid: names get clipped in a compact tile, and
+                  the pattern subtitle (e.g. "Cable Pushdown" vs "Barbell Extension") is the
+                  closest the data has to "which part of Triceps this actually emphasizes". */}
+              <ExerciseSearchList items={alts} onGuide={setGuideFor} empty="No matches."
+                onPick={a=>{
+                  const altLast=getLastPerformance(a.name,gymSessions);
+                  const altAdvice=altLast?null:adviseWeight(a.name,gymSessions,gymExerciseLibrary);
+                  const altW=altLast?altLast.startWeight:(altAdvice?String(altAdvice.weight):"");
+                  // Writes to `ci`, the row's own combo — rows are no longer guaranteed to be in
+                  // the currently-active combo now that the whole plan is on screen.
+                  updateAction(s=>{
+                    const cc={...s.combos[ci]};
+                    const idx=cc.exercises.findIndex(x=>x.id===ex.id); if(idx<0) return s;
+                    const old=cc.exercises[idx];
+                    const combos=[...s.combos];
+                    if(!(old.sets||[]).length){
+                      // Nothing logged yet: a straight rename in place.
+                      cc.exercises=cc.exercises.map(x=>x.id===ex.id?{...x,name:a.name,weight:altW}:x);
+                      combos[ci]=cc; return {...s,combos};
+                    }
+                    // Mid-combo: the old exercise keeps the sets already done (marked as swapped
+                    // out, so it no longer holds up a round) and the replacement takes over its slot.
+                    const fresh={id:Date.now()+Math.random(),name:a.name,type:old.type||"weighted",weight:altW,unit:old.unit||"kg",sets:[]};
+                    cc.exercises=[...cc.exercises.slice(0,idx),{...old,retired:true,swappedTo:a.name},fresh,...cc.exercises.slice(idx+1)];
+                    combos[ci]=cc;
+                    // If the old one was already done this round, the new one counts as done too.
+                    const h={...(s.roundHandled||{})}; if(h[old.id]) h[fresh.id]=h[old.id];
+                    const cursor=s.currentComboIdx===ci&&s.currentExInRound>=idx?s.currentExInRound+1:s.currentExInRound;
+                    return {...s,combos,roundHandled:h,currentExInRound:cursor};
+                  });
+                  setSwapOpenFor(null); setSwapSearch("");
+                }}/>
+            </div>);
+          })()}
         </div>);
         })}
       </div>);
@@ -8427,6 +8679,36 @@ function CancelConfirmBox({onSaveFinish, onDiscard, onKeepGoing}){
 // ── Gym Setup Sheet ─────────────────────────────────────────────────────────
 // Pick default gym weekdays, set the overall training method, and jump into each
 // scheduled day's template editor.
+// "What my gym doesn't have" - a photo grid; tap to mark a piece of equipment missing.
+function GymEquipmentPicker({missing, setMissing}){
+  const [open, setOpen] = useState(false);
+  const miss = new Set(missing||[]);
+  const toggle = id => setMissing(miss.has(id) ? [...miss].filter(x => x !== id) : [...miss, id]);
+  return(<div style={{background:C.card,border:`1px solid ${open?C.orange:C.border}`,borderRadius:12,padding:"12px 14px",marginBottom:16}}>
+    <button onClick={()=>setOpen(o=>!o)} aria-expanded={open} style={{width:"100%",background:"none",border:"none",display:"flex",justifyContent:"space-between",alignItems:"center",padding:0,textAlign:"left"}}>
+      <span>
+        <span style={{display:"block",fontSize:T.body,fontWeight:600,color:open?C.orange:C.text}}>🏋 Equipment your gym doesn't have</span>
+        <span style={{display:"block",fontSize:T.label,color:C.muted,marginTop:2}}>{miss.size?`${miss.size} missing: ${[...miss].map(equipLabel).join(", ")}`:"Nothing marked — every exercise is offered"}</span>
+      </span>
+      <span style={{fontSize:11,color:C.muted}}>{open?"▲":"▼"}</span>
+    </button>
+    {open&&(<>
+      <div style={{fontSize:T.label,color:C.muted,margin:"10px 0",lineHeight:1.45}}>Tap anything your gym doesn't have. Exercises that need it are left out of swap suggestions and built plans, and flagged in a session.</div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:7}}>{GYM_EQUIPMENT.map(q=>{
+        const off = miss.has(q.id);
+        return(<button key={q.id} onClick={()=>toggle(q.id)} aria-pressed={off} aria-label={`${q.label}${off?" — not at my gym":""}`}
+          style={{position:"relative",padding:0,borderRadius:R.md,overflow:"hidden",border:`1px solid ${off?C.red:C.border}`,background:C.bg,textAlign:"center"}}>
+          <div style={{height:64,background:"#fff",position:"relative"}}>
+            <img src={EXERCISE_DEMO_BASE+q.pic+"/0.jpg"} alt="" loading="lazy" onError={e=>{e.currentTarget.style.display="none";}}
+              style={{width:"100%",height:"100%",objectFit:"cover",filter:off?"grayscale(1)":"none",opacity:off?0.35:1}}/>
+            {off&&<span style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:28,color:C.red,fontWeight:800}}>✕</span>}
+          </div>
+          <div style={{fontSize:10.5,lineHeight:1.25,padding:"5px 4px",color:off?C.red:C.text,fontWeight:off?700:500,minHeight:28}}>{q.label}</div>
+        </button>);
+      })}</div>
+    </>)}
+  </div>);
+}
 function GymSetupSheet({gymSchedule,setGymSchedule,gymSettings,setGymSettings,gymTemplates,setGymTemplates,gymDayAssign,setGymDayAssign,gymExerciseLibrary,onEditTemplate,onClose}){
   const dayIds = gymDayIds(gymTemplates);
   // Assigning a weekday cycles it through: rest → Day 1 → Day 2 → … → rest. One tap moves a
@@ -8443,7 +8725,7 @@ function GymSetupSheet({gymSchedule,setGymSchedule,gymSettings,setGymSettings,gy
   });
   const addDay = () => {
     const id = nextGymDayId(gymTemplates);
-    setGymTemplates(prev => ({...(prev||{}), [id]: {name:`Day ${id.slice(1)}`, warmup:null, cooldown:null, combos:[]}}));
+    setGymTemplates(prev => ({...(prev||{}), [id]: {name:`Day ${gymDayIds(prev).length+1}`, order:gymDayIds(prev).length, warmup:null, cooldown:null, combos:[]}}));
     return id;
   };
   const deleteDay = id => {
@@ -8472,7 +8754,7 @@ function GymSetupSheet({gymSchedule,setGymSchedule,gymSettings,setGymSettings,gy
   const toggleAutoDay=wd=>setAutoDays(prev=>prev.includes(wd)?prev.filter(x=>x!==wd):[...prev,wd].sort((a,b)=>WEEKDAY_ORDER.indexOf(a)-WEEKDAY_ORDER.indexOf(b)));
   const generate=()=>{
     if(!autoDays.length)return;
-    setAutoPreview(autoBuildGymPlan(autoDays,preference,gymExerciseLibrary));
+    setAutoPreview(autoBuildGymPlan(autoDays,preference,gymExerciseLibrary,gymSettings?.missingEquipment));
   };
   // The builder still thinks in weekdays (that is how a split is chosen — 3 days/week means
   // push/pull/legs), but what it produces is numbered training days plus the assignment that
@@ -8535,6 +8817,8 @@ function GymSetupSheet({gymSchedule,setGymSchedule,gymSettings,setGymSettings,gy
       style={{width:"100%",padding:"10px 0",borderRadius:R.md,background:"none",border:`1px dashed ${C.lime}60`,color:C.lime,fontSize:T.sm,fontWeight:600,marginBottom:16}}>
       + Add training day
     </button>
+
+    <GymEquipmentPicker missing={gymSettings?.missingEquipment||[]} setMissing={m=>setGymSettings(p=>({...(p||{}),missingEquipment:m}))}/>
 
     <div style={{fontSize:11,color:C.muted,fontFamily:"monospace",textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:8}}>Training method</div>
     <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:16}}>{TRAINING_METHODS.map(m=>(
@@ -9171,7 +9455,7 @@ function GymStartSheet({todayWeekday,todayDayId,gymTemplates,gymExerciseLibrary,
   const exNames=id=>((gymTemplates||{})[id]?.combos||[]).flatMap(c=>(c.exercises||[]).map(e=>e.name));
   const todayLabel=todayDayId?gymDayLabel(gymTemplates,todayDayId):null;
   const sets=Number(gymSettings?.targetSetsPerCombo)||3;
-  const built=view==="build"?buildQuickSession({minutes,preference:pref,groups,library:gymExerciseLibrary,gymSessions,setsPerExercise:sets}):null;
+  const built=view==="build"?buildQuickSession({minutes,preference:pref,groups,library:gymExerciseLibrary,gymSessions,setsPerExercise:sets,missing:gymSettings?.missingEquipment||[]}):null;
   const toggleGroup=g=>setGroups(p=>p.includes(g)?p.filter(x=>x!==g):[...p,g]);
   const recovering=recentlyTrainedGroups(gymSessions,gymExerciseLibrary);
   const overlapFor=id=>planMuscleGroups((gymTemplates||{})[id],gymExerciseLibrary).filter(g=>recovering[g]);
@@ -9387,8 +9671,8 @@ function ActivityTab({dayData,setDayData,profile,weights,setWeights,weightPhases
         gymTemplates={gymTemplates||{}} setGymTemplates={setGymTemplates}
         gymDayAssign={gymDayAssign||{}} setGymDayAssign={setGymDayAssign}
         gymExerciseLibrary={gymExerciseLibrary||[]} setGymExerciseLibrary={setGymExerciseLibrary}
-        onEditTemplate={id=>{setGymSetupOpen(false);setEditingDayId(id);}}
-        onClose={()=>setGymSetupOpen(false)}
+        onEditTemplate={id=>{setGymTemplates(prev=>renumberGymDays(prev,gymDayAssign)||prev);setGymSetupOpen(false);setEditingDayId(id);}}
+        onClose={()=>{setGymTemplates(prev=>renumberGymDays(prev,gymDayAssign)||prev);setGymSetupOpen(false);}}
       />}
       {editingDayId!==null&&<GymTemplateEditor
         dayId={editingDayId}
@@ -9396,6 +9680,7 @@ function ActivityTab({dayData,setDayData,profile,weights,setWeights,weightPhases
         assignedWeekdays={Object.keys(gymDayAssign||{}).filter(wd=>gymDayAssign[wd]===editingDayId).map(Number)}
         setTemplate={t=>setGymTemplates(prev=>({...(prev||{}),[editingDayId]:t}))}
         gymExerciseLibrary={gymExerciseLibrary||[]} setGymExerciseLibrary={setGymExerciseLibrary}
+        gymSessions={gymSessions||[]} gymSettings={gymSettings}
         onClose={()=>setEditingDayId(null)}
       />}
       {showGymHistory&&<GymHistoryPanel gymSessions={gymSessions||[]} setGymSessions={setGymSessions} gymExerciseLibrary={gymExerciseLibrary||[]} setGymExerciseLibrary={setGymExerciseLibrary} onClose={()=>setShowGymHistory(false)}/>}
@@ -11952,6 +12237,8 @@ function App(){
       await store.set("fit_gym_day_assign",gAssign);
       console.log("[update] Gym plans moved from weekdays to numbered training days");
     }
+    const renumbered=renumberGymDays(gTemplates,gAssign);
+    if(renumbered){ gTemplates=renumbered; await store.set("fit_gym_templates",gTemplates); }
     const gSessions=await store.get("fit_gym_sessions",[]);
     const gSettings=await store.get("fit_gym_settings",{trainingMethod:"maintain",customNote:""});
     const gActive=await store.get("fit_gym_active_session",null);

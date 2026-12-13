@@ -2444,7 +2444,8 @@ function getTDEE(profile,weight){
   const age=calcAge(profile?.birthday);
   const bmr=profile.sex==="female"?10*weight+6.25*profile.heightCm-5*age-161:10*weight+6.25*profile.heightCm-5*age+5;
   const lev=ACT_LEVELS.find(l=>l.id===(profile.activityLevel||"light"));
-  return Math.round(bmr*(lev?.m||1.35));
+  // maintAdjust: the calibration the maintenance check-in learned from the weight trend (kcal).
+  return Math.round(bmr*(lev?.m||1.35)) + Math.round(Number(profile.maintAdjust)||0);
 }
 // Expected net burn for a planned day type, scaled to the person.
 // Replaces the old fixed `DAY_BURN = {gym:300, run_short:400, run_long:600}` table, which
@@ -2609,6 +2610,100 @@ function getMaint(profile,dayType,weight,extraBurn=0,hasLoggedActivity=false,dai
   const stepBonus = stepsKcal(dailySteps, profile.activityLevel||"sedentary", weight);
   return Math.round(tdee + dayBurnTotal(dayType, extraBurn, hasLoggedActivity, weight, gymSessions, dayId) + stepBonus);
 }
+// ── Maintenance check-in ─────────────────────────────────────────────────────
+// Maintenance is a formula (BMR x activity level) and real maintenance drifts away from it -
+// with muscle gained, steps, NEAT. The weight trend is the ground truth: over two weeks of
+// faithful logging, real maintenance = what you ate - what the scale says you stored
+// (7700 kcal per kg). When that differs from the app's figure by 150+ kcal, Today asks whether
+// to move maintenance. Only well-logged stretches count (10+ logged days of the last 14, at
+// least 70% of them on the calorie target and 70% on protein, 4+ weigh-ins over 10+ days,
+// the same goal throughout), and only data from after the last move. The step taken is 80% of
+// what was measured, at most 500 kcal, since two weeks of scale readings are noisy.
+const MAINT_CHECK = {DAYS:14, MIN_LOGGED:10, MIN_WEIGHINS:4, MIN_SPAN_DAYS:10, MIN_SHIFT:150, MAX_STEP:500, SNOOZE_DAYS:3, KCAL_PER_KG:7700};
+const requestedAdj = (log, profile) => {
+  const goal = log?.goalMode || profile?.goal || "maintain";
+  const sub = log ? (log.goalSubmode || goal) : (profile?.goalSubmode || goal);
+  const custom = log ? (log.customDeficit ?? profile?.customDeficit) : profile?.customDeficit;
+  return sub === "custom" ? (custom || 0) : (GOAL_DEFICIT[sub] ?? GOAL_DEFICIT[goal] ?? 0);
+};
+function maintenanceCheck({logs, weights, profile, gymSessions, today}) {
+  if (!profile || !today) return null;
+  const cal = profile.maintCalib || {};
+  if (cal.snoozeUntil && today < cal.snoozeUntil) return null;
+  const start = dayBefore(today, MAINT_CHECK.DAYS), end = dayBefore(today, 1);
+  if (cal.lastDate && cal.lastDate >= start) return null; // not two weeks of fresh data since the last move
+  const ws = (weights||[]).filter(w => w && w.date && w.weight > 0);
+  const weightAt = d => (ws.find(w => w.date <= d) || ws[ws.length-1] || {}).weight || null;
+  if (!getTDEE(profile, weightAt(today) || 0)) return null;
+  const goal = profile.goal || "maintain";
+  const days = [];
+  for (let i = MAINT_CHECK.DAYS; i >= 1; i--) {
+    const d = dayBefore(today, i), log = logs?.[d];
+    if (!log || !(log.meals||[]).length) continue;
+    if ((log.goalMode || goal) !== goal) return null; // the goal changed inside the window
+    const w = weightAt(d); if (!w) continue;
+    const hp = {...profile, goal, goalSubmode: log.goalSubmode || goal, customDeficit: log.customDeficit ?? profile.customDeficit, maintAdjust: log.maintAdjust ?? 0};
+    const acts = log.activities||[], burn = acts.reduce((a,x)=>a+(x.kcal||0),0) + (log.burnedExtra||0);
+    const t = getDT(hp, log.dayType||"rest", w, burn, acts.length>0, log.dailySteps||0, gymSessions);
+    const m = getMaint(hp, log.dayType||"rest", w, burn, acts.length>0, log.dailySteps||0, gymSessions);
+    const kcal = log.meals.reduce((a,x)=>a+(x.kcal||0),0), protein = log.meals.reduce((a,x)=>a+(x.protein||0),0);
+    if (!t?.kcal || !m || kcal < t.kcal * 0.5) continue; // half a day logged says nothing
+    days.push({d, kcal, protein, target:t.kcal, tProt:t.protein, maint:m});
+  }
+  if (days.length < MAINT_CHECK.MIN_LOGGED) return null;
+  const onKcal = days.filter(x => Math.abs(x.kcal - x.target) <= Math.max(150, x.target * 0.08)).length;
+  const onProt = days.filter(x => !x.tProt || x.protein >= x.tProt * 0.9).length;
+  if (onKcal < days.length * 0.7 || onProt < days.length * 0.7) return null;
+  const wIn = ws.filter(w => w.date >= start && w.date <= today).sort((a,b) => a.date.localeCompare(b.date));
+  if (wIn.length < MAINT_CHECK.MIN_WEIGHINS) return null;
+  const span = (new Date(wIn[wIn.length-1].date+"T12:00:00") - new Date(wIn[0].date+"T12:00:00")) / 86400000;
+  if (span < MAINT_CHECK.MIN_SPAN_DAYS) return null;
+  const trend = linRegTrend(wIn); // kg per week
+  if (trend == null || !isFinite(trend)) return null;
+  const avg = k => days.reduce((a,x)=>a+x[k],0) / days.length;
+  const avgIntake = avg("kcal"), appMaint = avg("maint");
+  const realTdee = avgIntake - trend * MAINT_CHECK.KCAL_PER_KG / 7;
+  const shift = realTdee - appMaint;
+  if (Math.abs(shift) < MAINT_CHECK.MIN_SHIFT) return null;
+  const step = Math.sign(shift) * Math.min(MAINT_CHECK.MAX_STEP, Math.round(Math.abs(shift) * 0.8 / 25) * 25);
+  // The surplus/deficit before the latest manual raise, if there was one in the loaded history:
+  // offered as "go back to it" because the raise was compensating for the stale maintenance.
+  const currentSurplus = requestedAdj(null, profile);
+  const older = Object.keys(logs||{}).sort().reverse().map(d => logs[d]).filter(l => l && (l.meals||[]).length && (l.goalMode || goal) === goal);
+  const prev = older.map(l => requestedAdj(l, profile)).find(v => v !== currentSurplus);
+  const prevSurplus = prev != null && Math.abs(prev) < Math.abs(currentSurplus) && Math.sign(prev || currentSurplus) === Math.sign(currentSurplus) ? prev : null;
+  return {days: days.length, from: days[0].d, to: days[days.length-1].d, trend, avgIntake: Math.round(avgIntake), appMaint: Math.round(appMaint),
+    realTdee: Math.round(realTdee), shift: Math.round(shift), step, currentSurplus, prevSurplus, goal};
+}
+// The Today-tab card for the check-in.
+function MaintCheckCard({check, previewKcal, onAccept, onSnooze}){
+  const up = check.step > 0, signed = n => `${n>0?"+":n<0?"−":""}${Math.abs(n)}`;
+  const t2 = Math.abs(check.trend).toFixed(2);
+  const tr = Math.abs(check.trend) < 0.1 ? `stayed about flat (${t2==="0.00"?"":check.trend>0?"+":"−"}${t2} kg/week)` : `${check.trend>0?"went up":"went down"} ${t2} kg/week`;
+  const goalWord = check.goal==="bulk" ? "surplus" : check.goal==="cut" ? "deficit" : "adjustment";
+  // Today's target under each option, from the real target formula (it caps the surplus/deficit
+  // at 25% of maintenance, so simple addition would be off).
+  const todayTarget = patch => { const k = previewKcal ? previewKcal(patch) : null; return k ? ` (today ≈ ${k} kcal)` : ""; };
+  const btn = primary => ({width:"100%",minHeight:44,borderRadius:9,marginTop:7,fontSize:12.5,fontWeight:700,textAlign:"left",padding:"9px 12px",
+    background:primary?C.lime:"none",border:primary?"none":`1px solid ${C.lime}66`,color:primary?"#000":C.lime});
+  return(<div role="region" aria-label="Maintenance check-in" style={{background:`${C.blue}10`,border:`1px solid ${C.blue}66`,borderRadius:12,padding:"12px 14px",marginBottom:12}}>
+    <div style={{fontSize:T.body,fontWeight:700,color:C.text}}>⚖️ Your maintenance seems to have moved</div>
+    <div style={{fontSize:12,color:C.muted,marginTop:5,lineHeight:1.5}}>
+      Over the last {check.days} logged days you ate about <b style={{color:C.text}}>{check.avgIntake} kcal</b> a day and hit your targets, and your weight {tr}.
+      That fits a real maintenance of about <b style={{color:C.text}}>{check.realTdee} kcal</b> — {Math.abs(check.shift)} kcal {up?"more":"less"} than the {check.appMaint} kcal the app is using.
+    </div>
+    <div style={{fontSize:11,color:C.muted,marginTop:4,lineHeight:1.4}}>Two weeks of weigh-ins are noisy, so it moves {Math.abs(check.step)} kcal now (80% of the gap, at most {MAINT_CHECK.MAX_STEP}) and checks again after two more weeks.</div>
+    {check.prevSurplus!=null&&<button onClick={()=>onAccept(true)} style={btn(true)}>
+      Move maintenance {signed(check.step)} kcal and go back to your {signed(check.prevSurplus)} {goalWord}{todayTarget({goalSubmode:"custom", customDeficit:check.prevSurplus})}
+    </button>}
+    <button onClick={()=>onAccept(false)} style={btn(check.prevSurplus==null)}>
+      Move maintenance {signed(check.step)} kcal, keep the {signed(check.currentSurplus)} {goalWord}{todayTarget({})}
+    </button>
+    <button onClick={onSnooze} style={{width:"100%",minHeight:40,marginTop:7,borderRadius:9,background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:12}}>
+      Not now — check again in {MAINT_CHECK.SNOOZE_DAYS} days
+    </button>
+  </div>);
+}
 // Trend over the last ~21 days (or up to 14 entries if you weigh more often).
 // Requires at least 4 entries spanning at least 3 days. Returns kg/week (negative = losing).
 // Linear regression over a set of {date, weight} entries.
@@ -2652,7 +2747,7 @@ function dayHitKcalGoal(log, profile, weightForDay, gymSessions) {
   const consumed = log.meals.reduce((a,m)=>a+(m.kcal||0),0);
   if (consumed <= 0) return false;
   const goal = log.goalMode || profile?.goal || "maintain";
-  const histProfile = {...(profile||{}), goal, goalSubmode: log.goalSubmode || goal, customDeficit: log.customDeficit ?? profile?.customDeficit};
+  const histProfile = {...(profile||{}), goal, goalSubmode: log.goalSubmode || goal, customDeficit: log.customDeficit ?? profile?.customDeficit, maintAdjust: log.maintAdjust ?? 0};
   const actBurn = (log.activities||[]).reduce((s,a)=>s+(a.kcal||0),0) + (log.burnedExtra||0);
   const target = getDT(histProfile, log.dayType||"rest", weightForDay, actBurn,
                        (log.activities||[]).length>0, log.dailySteps||0, gymSessions).kcal;
@@ -2712,6 +2807,9 @@ const ACHIEVEMENTS = [
   {id:"supp_7",      icon:"💊", label:"Consistent",     desc:"7-day supplement streak",            test:s=>s.bestSupp>=7},
   {id:"supp_30",     icon:"🧬", label:"Never Misses",   desc:"30-day supplement streak",           test:s=>s.bestSupp>=30},
   {id:"weigh_20",    icon:"⚖️", label:"Tracked",        desc:"Log your weight 20 times",           test:s=>s.weighIns>=20},
+  {id:"pr_1",        icon:"🏅", label:"Personal Best",  desc:"Set your first gym record",          test:s=>s.prs>=1},
+  {id:"pr_10",       icon:"📈", label:"Record Breaker", desc:"Set 10 gym records",                 test:s=>s.prs>=10},
+  {id:"pr_50",       icon:"🦾", label:"Unstoppable",    desc:"Set 50 gym records",                 test:s=>s.prs>=50},
 ];
 // ── XP and levels ─────────────────────────────────────────────────────────────
 // Modelled on what actually makes Duolingo sticky, adapted to a tracker rather than copied:
@@ -2742,6 +2840,10 @@ const XP = {
   PER_SET_CAP: 40,
   ACTIVITY: 25,          // a logged run/walk (not a gym session)
   STREAK_DAY_CAP: 30,    // streak bonus = min(streak length, this)
+  GYM_PR: 25,            // a personal record on an exercise (heaviest / best est. 1RM / most reps)
+  GYM_PR_CAP: 100,       // ...per day
+  BEAT_LAST: 5,          // more total work on an exercise than last time (no record needed)
+  BEAT_LAST_CAP: 25,
 };
 const DAILY_XP_GOALS = [
   {id:"casual",  label:"Casual",   xp:50,  desc:"Log your food"},
@@ -2769,10 +2871,11 @@ const LEVEL_TIERS = [
 ];
 const ROMAN = ["I","II","III","IV","V","VI","VII","VIII","IX","X"];
 const MAX_LEVEL = 100;
-// Cumulative XP required to REACH level L. The 1.85 exponent makes the first levels fast (the
-// hook) and the last ones a genuine multi-year climb, without the curve ever flattening into
-// "nothing I do moves this".
-const xpForLevel = L => L<=1 ? 0 : Math.round(50 * Math.pow(L-1, 1.85));
+// Cumulative XP required to REACH level L. Steeper than it was (exponent 2.39, was 1.85) but
+// starting far lower, so the first levels come quickly and the later ones slow down. At a
+// typical ~150 XP a day: level 10 in about two weeks, 20 in ~2.5 months, 30 in ~6 months,
+// 40 in about a year, 50 in ~1.7 years - and 100 stays a genuine multi-year climb.
+const xpForLevel = L => L<=1 ? 0 : Math.round(8.2 * Math.pow(L-1, 2.39));
 function levelInfo(totalXp){
   const xp = Math.max(0, Math.round(totalXp||0));
   let level = 1;
@@ -2791,6 +2894,44 @@ function levelInfo(totalXp){
     isMax: level>=MAX_LEVEL,
   };
 }
+// Gym records and "beat last time", per date, from the finished sessions (walked oldest first,
+// so each session is judged only against what came before it). A record = heavier than ever,
+// a better estimated 1RM, or - for a no-load exercise - more reps than ever. An exercise's very
+// first session sets the bar and earns nothing. "Beat last time" = more total work (kg x reps,
+// or reps when there's no load) than the previous session of that exercise, without a record.
+const _prIndexCache = new WeakMap();
+function gymPrIndex(gymSessions) {
+  const list = gymSessions || [];
+  if (_prIndexCache.has(list)) return _prIndexCache.get(list);
+  const byDate = {}, best = {};
+  let total = 0;
+  const order = list.map((s, i) => ({s, i})).sort((a, b) => String(a.s.date).localeCompare(String(b.s.date)) || b.i - a.i);
+  for (const {s} of order) {
+    for (const c of (s.combos||[])) for (const ex of (c.exercises||[])) {
+      const sets = (ex.sets||[]).map(st => ({w: parseFloat(setWeightOf(st, ex)) || 0, r: Number(st.reps) || 0})).filter(x => x.r > 0);
+      if (!sets.length) continue;
+      const k = normExName(ex.name);
+      const cur = {
+        maxW: Math.max(0, ...sets.map(x => x.w)),
+        e1: Math.max(0, ...sets.map(x => epley1RM(x.w, x.r))),
+        reps: Math.max(...sets.map(x => x.r)),
+        vol: sets.reduce((a, x) => a + x.w * x.r, 0),
+        totReps: sets.reduce((a, x) => a + x.r, 0),
+      };
+      const prev = best[k];
+      if (prev) {
+        const d = byDate[s.date] || (byDate[s.date] = {prs: 0, beats: 0, prNames: []});
+        const pr = (cur.maxW > 0 && cur.maxW > prev.maxW) || (cur.e1 > 0 && cur.e1 > prev.e1 + 0.01) || (prev.maxW === 0 && cur.maxW === 0 && cur.reps > prev.reps);
+        if (pr) { d.prs++; total++; if (!d.prNames.includes(ex.name)) d.prNames.push(ex.name); }
+        else if (cur.vol > 0 ? cur.vol > prev.lastVol : (prev.lastVol === 0 && cur.totReps > prev.lastReps)) d.beats++;
+        best[k] = {maxW: Math.max(prev.maxW, cur.maxW), e1: Math.max(prev.e1, cur.e1), reps: Math.max(prev.reps, cur.reps), lastVol: cur.vol, lastReps: cur.totReps};
+      } else best[k] = {maxW: cur.maxW, e1: cur.e1, reps: cur.reps, lastVol: cur.vol, lastReps: cur.totReps};
+    }
+  }
+  const out = {byDate, total};
+  _prIndexCache.set(list, out);
+  return out;
+}
 // XP earned on one date, itemised. The breakdown is returned (not just a total) because "you
 // got 85 XP" is meaningless feedback — "meals 30, calorie goal 30, weigh-in 10, streak 15" is
 // what tells someone which behaviour to repeat.
@@ -2804,7 +2945,7 @@ function dayXpBreakdown({date, log, profile, weightForDay, gymSessions, medicati
   if (log && dayHitKcalGoal(log, profile, weightForDay, gymSessions)) parts.push({key:"kcal", label:"Calorie target hit", xp:XP.KCAL_GOAL});
   if (log && meals.length){
     const goal = log.goalMode || profile?.goal || "maintain";
-    const histProfile = {...(profile||{}), goal, goalSubmode: log.goalSubmode || goal, customDeficit: log.customDeficit ?? profile?.customDeficit};
+    const histProfile = {...(profile||{}), goal, goalSubmode: log.goalSubmode || goal, customDeficit: log.customDeficit ?? profile?.customDeficit, maintAdjust: log.maintAdjust ?? 0};
     const actBurn = (log.activities||[]).reduce((s,a)=>s+(a.kcal||0),0) + (log.burnedExtra||0);
     const target = getDT(histProfile, log.dayType||"rest", weightForDay, actBurn, (log.activities||[]).length>0, log.dailySteps||0, gymSessions);
     const protein = meals.reduce((a,m)=>a+(m.protein||0),0);
@@ -2815,6 +2956,9 @@ function dayXpBreakdown({date, log, profile, weightForDay, gymSessions, medicati
     const sets = sess.reduce((n,s)=>n+(s.combos||[]).reduce((m,c)=>m+(c.exercises||[]).reduce((k,e)=>k+(e.sets||[]).length,0),0),0);
     parts.push({key:"gym", label:`Gym session${sess.length>1?`s (${sess.length})`:""}`,
       xp: XP.GYM_SESSION*sess.length + Math.min(XP.PER_SET_CAP, sets*XP.PER_SET)});
+    const pr = gymPrIndex(gymSessions).byDate[date];
+    if (pr?.prs) parts.push({key:"pr", label:`${pr.prs} personal record${pr.prs>1?"s":""} (${pr.prNames.slice(0,3).join(", ")}${pr.prNames.length>3?"…":""})`, xp:Math.min(XP.GYM_PR_CAP, pr.prs*XP.GYM_PR)});
+    if (pr?.beats) parts.push({key:"beat", label:`Beat last time on ${pr.beats} exercise${pr.beats>1?"s":""}`, xp:Math.min(XP.BEAT_LAST_CAP, pr.beats*XP.BEAT_LAST)});
   }
   // Activities that aren't the gym session already counted above.
   const otherActs = (log?.activities||[]).filter(a=>a.type!=="gym");
@@ -2824,10 +2968,45 @@ function dayXpBreakdown({date, log, profile, weightForDay, gymSessions, medicati
   if (streakLenOnDay > 1) parts.push({key:"streak", label:`${streakLenOnDay}-day streak bonus`, xp:Math.min(XP.STREAK_DAY_CAP, streakLenOnDay)});
   return {parts, total: parts.reduce((n,p)=>n+p.xp, 0)};
 }
+// Walk dates in order adding up XP. Shared by computeProgress (the loaded recent window) and
+// xpArchive (everything older, summed once in the background at startup), so both price a day
+// identically. `state` carries the meal streak across the boundary between the two.
+function walkXp({dates, logs, profile, weights, gymSessions, medications, medLog, state={run:0, lastMealDate:null}, onDay}) {
+  const weightAt = date => {
+    const exact = (weights||[]).find(w=>w.date===date);
+    if (exact) return exact.weight;
+    const earlier = (weights||[]).find(w=>w.date<=date);
+    return earlier?.weight || weights?.[0]?.weight || null;
+  };
+  const weighedDates = new Set((weights||[]).map(w=>w.date));
+  const hasMeals = d => { const l=logs[d]; return !!(l && (l.meals||[]).length); };
+  let {run, lastMealDate} = state, total = 0;
+  for (const d of dates) {
+    if (hasMeals(d)) { run = (lastMealDate && dayBefore(d)===lastMealDate) ? run+1 : 1; lastMealDate = d; }
+    const bd = dayXpBreakdown({date:d, log:logs[d], profile, weightForDay:weightAt(d), gymSessions, medications, medLog, streakLenOnDay: hasMeals(d) ? run : 0});
+    if (weighedDates.has(d)) { bd.parts.push({key:"weight", label:"Weight logged", xp:XP.WEIGH_IN}); bd.total += XP.WEIGH_IN; }
+    total += bd.total;
+    if (onDay) onDay(d, bd);
+  }
+  return {total, state:{run, lastMealDate}};
+}
+// Every date that could have earned XP: day logs, gym sessions, weigh-ins, supplement ticks.
+const xpCandidateDates = (logDates, gymSessions, weights, medLog) => [...new Set([
+  ...logDates, ...(gymSessions||[]).map(s=>s.date), ...(weights||[]).map(w=>w.date), ...(medLog||[]).map(l=>l.date),
+])].filter(Boolean).sort();
+// XP from all history OLDER than the in-memory window. The app keeps only ~60 days of day logs
+// in memory, and XP used to be summed from that window alone - so every meal, calorie hit and
+// protein hit more than two months old silently stopped counting, which is how a year of daily
+// logging still read "Rookie". The older logs are read once at startup and summed here.
+function xpArchive({olderLogs, cutoff, profile, weights, gymSessions, medications, medLog}) {
+  const dates = xpCandidateDates(Object.keys(olderLogs), gymSessions, weights, medLog).filter(d => d < cutoff);
+  const r = walkXp({dates, logs:olderLogs, profile, weights, gymSessions, medications, medLog});
+  return {cutoff, total:r.total, state:r.state, days:dates.length};
+}
 // One pass over the loaded history producing everything the UI needs.
 // `logs` is {dateStr: dayLog}; only the days already in memory are considered, so streaks are
 // bounded by however much history the app has loaded (60 days at boot).
-function computeProgress({logs, today, profile, weights, gymSessions, medications, medLog, gymSchedule}) {
+function computeProgress({logs, today, profile, weights, gymSessions, medications, medLog, gymSchedule, archive=null}) {
   const weightAt = date => {
     const exact = (weights||[]).find(w=>w.date===date);
     if (exact) return exact.weight;
@@ -2879,27 +3058,13 @@ function computeProgress({logs, today, profile, weights, gymSessions, medication
   // Recomputed from the same loaded window as the streaks, so it is always consistent with what
   // the logs actually say. Every date that could have earned anything is walked, not just dates
   // with a food log — a gym-only or weigh-in-only day still earns.
-  const weighedDates = new Set((weights||[]).map(w=>w.date));
-  const xpDates = [...new Set([
-    ...Object.keys(logs),
-    ...(gymSessions||[]).map(s=>s.date),
-    ...weighedDates,
-    ...(medLog||[]).map(l=>l.date),
-  ])].filter(Boolean).sort();
-  let totalXp = 0, run = 0, lastMealDate = null;
+  // Dates older than the archive cutoff were already summed by xpArchive (from the full logs);
+  // this walks only the in-memory window, continuing the archive's meal streak.
+  const xpDates = xpCandidateDates(Object.keys(logs), gymSessions, weights, medLog).filter(d => !archive || d >= archive.cutoff);
   let todayXp = {parts:[], total:0};
-  for (const d of xpDates) {
-    // Streak length as of this date, for the escalating streak bonus. Adjacency is checked on
-    // the calendar (dayBefore), not on array position — the date list has gaps.
-    if (hasMeals(d)) { run = (lastMealDate && dayBefore(d)===lastMealDate) ? run+1 : 1; lastMealDate = d; }
-    const bd = dayXpBreakdown({
-      date:d, log:logs[d], profile, weightForDay:weightAt(d), gymSessions, medications, medLog,
-      streakLenOnDay: hasMeals(d) ? run : 0,
-    });
-    if (weighedDates.has(d)) { bd.parts.push({key:"weight", label:"Weight logged", xp:XP.WEIGH_IN}); bd.total += XP.WEIGH_IN; }
-    totalXp += bd.total;
-    if (d === today) todayXp = bd;
-  }
+  const walked = walkXp({dates:xpDates, logs, profile, weights, gymSessions, medications, medLog,
+    state: archive?.state || {run:0, lastMealDate:null}, onDay:(d, bd) => { if (d === today) todayXp = bd; }});
+  const totalXp = walked.total + (archive?.total || 0);
   const lvl = levelInfo(totalXp);
   const goalXp = dailyGoalXp(profile);
 
@@ -2908,6 +3073,7 @@ function computeProgress({logs, today, profile, weights, gymSessions, medication
     gymSessions:(gymSessions||[]).length,
     weighIns:(weights||[]).length,
     fullTrainingWeeks,
+    prs: gymPrIndex(gymSessions).total,
     level: lvl.level, totalXp,
   };
   return {
@@ -2968,7 +3134,7 @@ function dayAdherence(log, date, weights, profile) {
   const dayWeight = weights.find(w=>w.date===date)?.weight;
   const wForDay = dayWeight || weights[0]?.weight || profile?.targetWeightKg || 70;
   const historicalGoal = log.goalMode || profile?.goal || "cut";
-  const histProfile = {...(profile||{}), goal: historicalGoal, goalSubmode: log.goalSubmode || historicalGoal, customDeficit: log.customDeficit ?? profile?.customDeficit};
+  const histProfile = {...(profile||{}), goal: historicalGoal, goalSubmode: log.goalSubmode || historicalGoal, customDeficit: log.customDeficit ?? profile?.customDeficit, maintAdjust: log.maintAdjust ?? 0};
   const dayTarget = getDT(histProfile, log.dayType||"rest", wForDay, actKcal, (log.activities||[]).length>0, log.dailySteps||0);
   return {kcal:totals.kcal, protein:totals.protein, targetKcal:dayTarget?.kcal||0, targetProtein:dayTarget?.protein||0, hasLog:(log.meals||[]).length>0};
 }
@@ -6993,6 +7159,8 @@ function XpDetailSheet({xp, profile, setProfile, onClose}){
     ["Log your weight", XP.WEIGH_IN],
     ["Take every supplement due", XP.SUPPS_COMPLETE],
     ["Finish a gym session", `${XP.GYM_SESSION} + ${XP.PER_SET}/set (max ${XP.PER_SET_CAP})`],
+    ["Set a gym record (heaviest, best 1RM, most reps)", `${XP.GYM_PR} each (max ${XP.GYM_PR_CAP}/day)`],
+    ["Beat last time on an exercise", `${XP.BEAT_LAST} each (max ${XP.BEAT_LAST_CAP}/day)`],
     ["Log a run or walk", XP.ACTIVITY],
     ["Daily streak bonus", `+1 per streak day (max ${XP.STREAK_DAY_CAP})`],
   ];
@@ -7063,7 +7231,7 @@ function XpDetailSheet({xp, profile, setProfile, onClose}){
     </div>
   </Sheet>);
 }
-function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProducts,profile,setProfile,latestWeight,weights,setWeights,onGoToSettings,medications,medLog,onMarkMed,gymSessions,progress,gymDayAssign,mealFavorites,setMealFavorites}){
+function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProducts,profile,setProfile,latestWeight,weights,setWeights,onGoToSettings,medications,medLog,onMarkMed,gymSessions,progress,gymDayAssign,mealFavorites,setMealFavorites,maintCheck=null,onMaintAccept,onMaintSnooze}){
   // Which specific numbered training plan (if any) is assigned to today's weekday — lets the
   // burn model use history from the SAME plan rather than pooling every gym day together.
   const todayDayId=(gymDayAssign||{})[new Date().getDay()]||null;
@@ -7134,8 +7302,8 @@ function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProduct
   // Commits one logged entry without closing the sheet — lets a barcode scan keep it open for
   // another item instead of forcing one-at-a-time exits.
   const addEntry=entry=>{
-    if(entry.type==="activity_from_meal"){setDayData(p=>({...p,burnedExtra:(p.burnedExtra||0)+entry.burnedKcal,goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit}));}
-    else{const{newProduct,...meal}=entry;setDayData(p=>({...p,meals:[...p.meals,meal],goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit}));
+    if(entry.type==="activity_from_meal"){setDayData(p=>({...p,burnedExtra:(p.burnedExtra||0)+entry.burnedKcal,goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit,maintAdjust:profile.maintAdjust||0}));}
+    else{const{newProduct,...meal}=entry;setDayData(p=>({...p,meals:[...p.meals,meal],goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit,maintAdjust:profile.maintAdjust||0}));
       // Validated before it reaches the pantry - see saveNewProductFromEntry.
       saveNewProductFromEntry(newProduct,products,setProducts,profile.apiKey);}
   };
@@ -7168,6 +7336,8 @@ function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProduct
       {/* The budget comes first. Everything that used to sit above it — weight entry, day type,
           steps, tags — is configuration you set once and then stop thinking about; this is the
           number the screen is opened to check. */}
+      {maintCheck&&!dt.unavailable&&<MaintCheckCard check={maintCheck} onAccept={onMaintAccept} onSnooze={onMaintSnooze}
+        previewKcal={patch=>getDT({...profile,...patch,maintAdjust:(Number(profile.maintAdjust)||0)+maintCheck.step},dayData.dayType,latestWeight,extraBurn,hasLoggedAct,dailySteps,gymSessions,todayDayId)?.kcal}/>}
       {!dt.unavailable&&<BudgetHero tot={tot} dt={dt} remKcal={remKcal} remProt={remProt} goal={profile.goal}/>}
 
       {/* Gamification is opt-out, not forced — Settings → Motivation. Someone who wants a plain
@@ -7256,7 +7426,7 @@ function TodayTab({dayData,setDayData,mealPreps,setMealPreps,products,setProduct
           {activeDayTypes().map(d=>{
             const active=dayData.dayType===d.id;
             const tKcal=getDT(profile,d.id,latestWeight,0,false,dailySteps,gymSessions).kcal;
-            return(<button key={d.id} onClick={()=>setDayData(p=>({...p,dayType:d.id,goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit}))}
+            return(<button key={d.id} onClick={()=>setDayData(p=>({...p,dayType:d.id,goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit,maintAdjust:profile.maintAdjust||0}))}
               className="no-hit"
               style={{flexShrink:0,minWidth:84,minHeight:72,padding:`${SP.sm}px ${SP.md}px`,borderRadius:R.md,border:`1px solid ${active?C.lime:C.border}`,background:active?`${C.lime}18`:C.bg,color:active?C.lime:C.muted,fontWeight:active?700:500,textAlign:"center"}}>
               <div style={{fontSize:18,lineHeight:1.2}}>{d.icon}</div>
@@ -8275,7 +8445,7 @@ function GymSessionPanel({session, setSession, gymSessions, gymSettings, latestW
     )}
     {prBanner&&<div role="status" style={{background:`${C.yellow}18`,border:`1px solid ${C.yellow}70`,borderRadius:10,padding:"10px 12px",marginBottom:10,display:"flex",alignItems:"center",gap:10}}>
       <span style={{fontSize:22}} aria-hidden="true">🏆</span>
-      <div style={{flex:1,minWidth:0}}><div style={{fontSize:T.body,fontWeight:700,color:C.yellow}}>New record — {prBanner.name}</div><div style={{fontSize:T.sm,color:C.text,fontFamily:"monospace"}}>{prBanner.text}</div></div>
+      <div style={{flex:1,minWidth:0}}><div style={{fontSize:T.body,fontWeight:700,color:C.yellow}}>New record — {prBanner.name} <span style={{color:C.lime}}>· +{XP.GYM_PR} XP</span></div><div style={{fontSize:T.sm,color:C.text,fontFamily:"monospace"}}>{prBanner.text}</div></div>
       <button onClick={()=>setPrBanner(null)} aria-label="Dismiss record" style={{background:"none",border:"none",color:C.muted,fontSize:18}}>×</button>
     </div>}
     {session.combos.map((c,ci)=>{
@@ -11056,7 +11226,7 @@ function HistoryTab({weights,setWeights,weightPhases,setWeightPhases,products,se
         // the user switched modes. Lock goalSubmode too: prefer the day's own stored submode if
         // we have one (future days, once stamped below), else fall back to the historical goal
         // itself so GOAL_DEFICIT[historicalGoal] is used rather than today's submode.
-        const histProfile = {...(profile||{}), goal: historicalGoal, goalSubmode: log.goalSubmode || historicalGoal, customDeficit: log.customDeficit ?? profile?.customDeficit};
+        const histProfile = {...(profile||{}), goal: historicalGoal, goalSubmode: log.goalSubmode || historicalGoal, customDeficit: log.customDeficit ?? profile?.customDeficit, maintAdjust: log.maintAdjust ?? 0};
         const dayTarget = getDT(histProfile, log.dayType||"rest", wForDay, fullActBurn, (log.activities||[]).length>0, log.dailySteps||0);
         const targetKcal = dayTarget?.kcal || 0;
         // Status: how does today's intake compare to target, given the goal?
@@ -11674,6 +11844,11 @@ function SettingsTab({profile,setProfile,weights,weightPhases,setWeightPhases,la
               </div>)}
             </div>)}
           </div>);})}</div>
+        {!!profile.maintAdjust&&<div style={{background:C.bg,border:`1px solid ${C.blue}55`,borderRadius:10,padding:"10px 14px",marginBottom:10}}>
+          <div style={{fontSize:12,color:C.blue,fontWeight:600}}>⚖️ Maintenance calibrated {profile.maintAdjust>0?"+":"−"}{Math.abs(profile.maintAdjust)} kcal</div>
+          <div style={{fontSize:11,color:C.muted,marginTop:3,lineHeight:1.4}}>Learned from your weight trend{profile.maintCalib?.lastDate?` (last moved ${new Date(profile.maintCalib.lastDate+"T12:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"})})`:""}. The app checks again after two more weeks of logging.</div>
+          <button onClick={()=>{if(confirm("Reset maintenance to the plain formula (no calibration)?"))setProfile(p=>({...p,maintAdjust:0}));}} style={{marginTop:6,padding:"5px 10px",borderRadius:6,background:"none",border:`1px solid ${C.border}`,color:C.muted,fontSize:11}}>Reset calibration</button>
+        </div>}
         {profile.temporaryGoal&&<div style={{background:"#141414",border:`1px solid ${C.orange}40`,borderRadius:10,padding:"10px 14px",marginBottom:10}}>
           <div style={{fontSize:12,color:C.orange,fontWeight:600,marginBottom:3}}>🔄 Temporary {profile.goal} active</div>
           <div style={{fontSize:11,color:C.muted}}>Reverts to <b>{profile.temporaryGoal.originalGoal}</b> on {new Date(profile.temporaryGoal.revertDate+"T12:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"})}</div>
@@ -12045,6 +12220,8 @@ function App(){
   // hitting storage on every render. 60 days is enough to show any streak worth displaying
   // while keeping the boot read small.
   const [recentLogs,setRecentLogs]=useState({});
+  const [xpArchiveState,setXpArchiveState]=useState(null); // XP from logs older than recentLogs
+
   // `today` is reactive state, not a const. If we use a const, leaving the app open across
   // midnight means React renders with a NEW today value but dayData still holds yesterday's
   // meals — and the setDayData closure writes that stale payload to today's storage key,
@@ -12296,11 +12473,23 @@ function App(){
     // delayed by it — streaks appearing a moment later is fine, a slower cold start is not.
     (async()=>{
       const idx = await store.get("fit_dates", []);
-      const recent = (Array.isArray(idx)?idx:[]).slice(0, 60);
+      const allDates = [...new Set(Array.isArray(idx)?idx:[])].filter(d=>typeof d==="string").sort().reverse();
+      const recent = allDates.slice(0, 60);
       const out = {};
       for (const d of recent) { const l = await store.get(`fit_day_${d}`, null); if (l) out[d] = l; }
       out[bootDate] = day;
       setRecentLogs(out);
+      // Older history, for XP only: read after the window above so nothing waits on it.
+      const older = allDates.slice(60);
+      if (older.length) {
+        const cutoff = recent[recent.length-1];
+        const olderLogs = {};
+        for (const d of older) { const l = await store.get(`fit_day_${d}`, null); if (l) olderLogs[d] = l; }
+        try {
+          setXpArchiveState(xpArchive({olderLogs, cutoff, profile:prof, weights:Array.isArray(wts)?wts:[], gymSessions:Array.isArray(gSessions)?gSessions:[],
+            medications:Array.isArray(meds)?meds:[], medLog:Array.isArray(mLog)?mLog:[]}));
+        } catch (e) { console.warn("[xp] history sum failed", e); }
+      }
     })();
     setToday(bootDate); // Make sure state matches what we just loaded
     lastLoadedDate.current = bootDate;
@@ -12445,8 +12634,8 @@ function App(){
   // Commits one logged entry without closing Quick Log — lets a barcode scan (or any future
   // multi-add flow) keep the sheet open for another item instead of forcing one-at-a-time exits.
   const addEntryQuick=entry=>{
-    if(entry.type==="activity_from_meal"){setDayData(p=>({...p,burnedExtra:(p.burnedExtra||0)+entry.burnedKcal,goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit}));}
-    else{const{newProduct,...meal}=entry;setDayData(p=>({...p,meals:[...p.meals,meal],goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit}));
+    if(entry.type==="activity_from_meal"){setDayData(p=>({...p,burnedExtra:(p.burnedExtra||0)+entry.burnedKcal,goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit,maintAdjust:profile.maintAdjust||0}));}
+    else{const{newProduct,...meal}=entry;setDayData(p=>({...p,meals:[...p.meals,meal],goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit,maintAdjust:profile.maintAdjust||0}));
       saveNewProductFromEntry(newProduct,products,setProducts,profile.apiKey);}
   };
   const handleQuickMealAdd=entry=>{addEntryQuick(entry);setQuickAction(null);};
@@ -12513,8 +12702,23 @@ function App(){
     if(date===today) setDayData(log);
   },[today,setDayData]);
   const progress = useMemo(()=>computeProgress({
-    logs:recentLogs, today, profile, weights, gymSessions, medications, medLog, gymSchedule,
-  }),[recentLogs,today,profile,weights,gymSessions,medications,medLog,gymSchedule]);
+    logs:recentLogs, today, profile, weights, gymSessions, medications, medLog, gymSchedule, archive:xpArchiveState,
+  }),[recentLogs,today,profile,weights,gymSessions,medications,medLog,gymSchedule,xpArchiveState]);
+  // Maintenance check-in (see maintenanceCheck). Shown on Today; accepting moves the learned
+  // maintenance, optionally putting the surplus/deficit back where it was before it was raised.
+  const maintCheck = useMemo(()=>{ try { return maintenanceCheck({logs:recentLogs, weights, profile, gymSessions, today}); } catch { return null; } },[recentLogs,weights,profile,gymSessions,today]);
+  const acceptMaintCheck = useCallback(backToPrev => {
+    if(!maintCheck) return;
+    const adj = Math.round((Number(profile.maintAdjust)||0) + maintCheck.step);
+    const surplusPatch = backToPrev && maintCheck.prevSurplus!=null ? {goalSubmode:"custom", customDeficit:maintCheck.prevSurplus} : {};
+    setProfile(p=>({...p, ...surplusPatch, maintAdjust:adj,
+      maintCalib:{...(p.maintCalib||{}), lastDate:today, snoozeUntil:null,
+        history:[...((p.maintCalib||{}).history||[]), {date:today, step:maintCheck.step, realTdee:maintCheck.realTdee, trendKgWk:maintCheck.trend}].slice(-20)}}));
+    setDayData(p=>({...p, maintAdjust:adj, ...surplusPatch}));
+  },[maintCheck,profile,today,setProfile,setDayData]);
+  const snoozeMaintCheck = useCallback(()=>{
+    setProfile(p=>({...p, maintCalib:{...(p.maintCalib||{}), snoozeUntil:dayBefore(today,-MAINT_CHECK.SNOOZE_DAYS)}}));
+  },[today,setProfile]);
   // Auto-revert temporary goal when its revert date arrives
   useEffect(()=>{
     if(!profile?.temporaryGoal)return;
@@ -12566,8 +12770,9 @@ function App(){
       </div>
     )}
     <div style={{flex:1,overflow:"hidden"}}>
-      {viewTab==="today"&&<TodayTab dayData={dayData} setDayData={setDayData} mealPreps={mealPreps} setMealPreps={setMealPreps} products={products} setProducts={setProducts} profile={profile} setProfile={setProfile} latestWeight={latestWeight} weights={weights} setWeights={setWeights} onGoToSettings={()=>setTab("more")} medications={medications} medLog={medLog} onMarkMed={markMedOccurrence} progress={progress} gymSessions={gymSessions} gymDayAssign={gymDayAssign} mealFavorites={mealFavorites} setMealFavorites={setMealFavorites}/>}
-      {viewTab==="food"&&<FoodTab mealPreps={mealPreps} setMealPreps={setMealPreps} products={products} setProducts={setProducts} profile={profile} weights={weights} weightPhases={weightPhases||[]} recipes={recipes} setRecipes={setRecipes} onLogMeal={meal=>setDayData(p=>({...p,meals:[...p.meals,meal],goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit}))} gymSessions={gymSessions}/>}
+      {viewTab==="today"&&<TodayTab dayData={dayData} setDayData={setDayData} mealPreps={mealPreps} setMealPreps={setMealPreps} products={products} setProducts={setProducts} profile={profile} setProfile={setProfile} latestWeight={latestWeight} weights={weights} setWeights={setWeights} onGoToSettings={()=>setTab("more")} medications={medications} medLog={medLog} onMarkMed={markMedOccurrence} progress={progress} gymSessions={gymSessions} gymDayAssign={gymDayAssign} mealFavorites={mealFavorites} setMealFavorites={setMealFavorites}
+        maintCheck={maintCheck} onMaintAccept={acceptMaintCheck} onMaintSnooze={snoozeMaintCheck}/>}
+      {viewTab==="food"&&<FoodTab mealPreps={mealPreps} setMealPreps={setMealPreps} products={products} setProducts={setProducts} profile={profile} weights={weights} weightPhases={weightPhases||[]} recipes={recipes} setRecipes={setRecipes} onLogMeal={meal=>setDayData(p=>({...p,meals:[...p.meals,meal],goalMode:profile.goal,goalSubmode:profile.goalSubmode,customDeficit:profile.customDeficit,maintAdjust:profile.maintAdjust||0}))} gymSessions={gymSessions}/>}
       {viewTab==="training"&&<ActivityTab dayData={dayData} setDayData={setDayData} profile={profile} weights={weights} setWeights={setWeights} weightPhases={weightPhases||[]} setWeightPhases={setWeightPhases} gymSchedule={gymSchedule} setGymSchedule={setGymSchedule} gymTemplates={gymTemplates} setGymTemplates={setGymTemplates} gymDayAssign={gymDayAssign} setGymDayAssign={setGymDayAssign} gymSessions={gymSessions} setGymSessions={setGymSessions} gymSettings={gymSettings} setGymSettings={setGymSettings} gymActiveSession={gymActiveSession} setGymActiveSession={setGymActiveSession} gymExerciseLibrary={gymExerciseLibrary} setGymExerciseLibrary={setGymExerciseLibrary} onFinishSession={finishGymSession}/>}
       {viewTab==="progress"&&<HistoryTab weights={weights} setWeights={setWeights} weightPhases={weightPhases||[]} setWeightPhases={setWeightPhases} products={products} setProducts={setProducts} profile={profile} medications={medications} medLog={medLog} progress={progress} onLogMed={logMedFor} onUnlogMed={unlogMed} onDayChanged={onHistoryDayChanged} mealPreps={mealPreps} setMealPreps={setMealPreps} mealFavorites={mealFavorites} setMealFavorites={setMealFavorites}/>}
       {viewTab==="more"&&<SettingsTab profile={profile} setProfile={setProfile} weights={weights} weightPhases={weightPhases||[]} setWeightPhases={setWeightPhases} latestWeight={latestWeight} medications={medications} setMedications={setMedications} dayTypes={dayTypes} setDayTypes={setDayTypes} onGoToProgress={()=>setTab("progress")}/>}

@@ -1,7 +1,7 @@
 // Cache name is bumped on every meaningful change to this file so the activate handler below
 // actually purges the old cache — it's also the only thing that makes the browser notice the
 // service worker itself changed and re-run install/activate.
-const CACHE = "kcal-tracker-v2";
+const CACHE = "foxtrack-v3";
 const ASSETS = [
   "https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js",
   "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js",
@@ -56,7 +56,9 @@ self.addEventListener("fetch", e => {
     caches.match(req).then(cached => {
       if (cached) return cached;
       return fetch(req).then(res => {
-        if (req.url.includes("cdnjs.cloudflare.com")) {
+        // Version-pinned libraries, the brand fonts and the exercise pictures never change at
+        // the same URL, so they are kept for offline use once seen. Food-search APIs are not.
+        if (req.url.includes("cdnjs.cloudflare.com") || req.url.includes("fonts.gstatic.com") || req.url.includes("fonts.googleapis.com") || req.url.includes("/exercises/")) {
           const clone = res.clone();
           caches.open(CACHE).then(c => c.put(req, clone));
         }

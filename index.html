@@ -10,7 +10,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"/>
   <meta name="apple-mobile-web-app-capable" content="yes"/>
   <meta name="mobile-web-app-capable" content="yes"/>
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+  <!-- "black", not "black-translucent": translucent draws the page under the status bar, but iOS then
+       makes it one status bar too short, which left the empty strip below the tab bar. -->
+  <meta name="apple-mobile-web-app-status-bar-style" content="black"/>
   <meta name="theme-color" content="#131210"/>
   <meta name="color-scheme" content="dark"/>
   <meta name="description" content="Foxtrack - track food, macros, water, workouts and body measurements. Snap a meal, follow your gym plan, see your progress."/>
@@ -12641,28 +12643,16 @@ function App(){
   // keyboard. Keeping --app-top synced to offsetTop keeps the whole shell visually pinned to
   // whatever is actually on screen.
   //
-  // The visual viewport is only trusted while the keyboard is up (a text field has focus and the
-  // visible area is clearly shorter). The rest of the time iOS can report it too short: after the
-  // keyboard closes, and on opening from the home screen, where it leaves out the status bar. The
-  // shell then stopped short of the screen edge with the tab bar floating above it. So without a
-  // keyboard the shell takes the tallest height the browser reports.
+  // The visual viewport is the ONLY size to trust. Opened from the home screen, iOS reports 100vh
+  // (and possibly innerHeight) taller than the area it lets the page draw in: about one status bar,
+  // 62px on an iPhone 16 Pro. A shell sized from those had its tab bar cut off below the visible
+  // area (2026-12-22). Being a little short leaves a strip; being too tall hides the navigation.
   useEffect(() => {
     const vv = window.visualViewport;
     const root = document.documentElement;
-    const standalone = navigator.standalone === true || !!(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
-    // 100vh is the whole screen in an installed app. In a browser tab it also counts the area
-    // under the toolbar, so it's only used when installed.
-    const probe = document.createElement("div");
-    probe.style.cssText = "position:fixed;top:0;left:0;width:0;height:100vh;visibility:hidden;pointer-events:none";
-    if (standalone) document.body.appendChild(probe);
-    const typing = () => { const a = document.activeElement; return !!a && (a.tagName === "TEXTAREA" || a.isContentEditable || (a.tagName === "INPUT" && !/^(checkbox|radio|button|submit|file|range|color)$/.test(a.type))); };
     const setAppMetrics = () => {
-      const full = Math.max(window.innerHeight || 0, vv ? vv.height : 0, standalone ? probe.offsetHeight : 0);
-      const keyboard = !!vv && typing() && vv.height * (vv.scale || 1) < full - 120;
-      root.style.setProperty("--app-height", `${keyboard ? vv.height : full}px`);
-      root.style.setProperty("--app-top", `${keyboard ? vv.offsetTop : 0}px`);
-      // iOS can leave the page panned after the keyboard goes away.
-      if (!keyboard && !typing() && window.scrollY > 0) window.scrollTo(0, 0);
+      root.style.setProperty("--app-height", `${vv ? vv.height : window.innerHeight}px`);
+      root.style.setProperty("--app-top", `${vv ? vv.offsetTop : 0}px`);
     };
     // iOS settles its bars a moment after these events, and doesn't always send a resize for it.
     let timers = [];
@@ -12671,7 +12661,7 @@ function App(){
     const on = [[window,"resize",setAppMetrics],[window,"orientationchange",settle],[window,"pageshow",settle],[document,"visibilitychange",settle],[document,"focusout",settle]];
     if (vv) on.push([vv,"resize",setAppMetrics],[vv,"scroll",setAppMetrics]);
     on.forEach(([t,e,f]) => t.addEventListener(e, f));
-    return () => { timers.forEach(clearTimeout); probe.remove(); on.forEach(([t,e,f]) => t.removeEventListener(e, f)); };
+    return () => { timers.forEach(clearTimeout); on.forEach(([t,e,f]) => t.removeEventListener(e, f)); };
   }, []);
 
   // Keep the focused field visible once the on-screen keyboard has opened.
